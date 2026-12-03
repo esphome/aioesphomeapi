@@ -23,6 +23,8 @@ from aioesphomeapi.model import (
     EventInfo,
     FanDirection,
     FanState,
+    HumidifierInfo,
+    HumidifierState,
     LightState,
     LockEntityState,
     LockState,
@@ -195,6 +197,41 @@ def test_event_basic() -> None:
     info = EventInfo(name="Button", key=1)
     state = Event(key=1, event_type="press")
     assert format_state_log(state, info) == "[S][event]: 'Button' >> 'press'"
+
+
+def test_humidifier_basic() -> None:
+    info = HumidifierInfo(name="Humidifier", key=1)
+    state = HumidifierState(
+        key=1,
+        on=True,
+        current_humidity=45.4,
+        target_humidity=50,
+        mode="auto",
+        active=True,
+    )
+    assert format_state_log(state, info) == (
+        "[S][humidifier]: 'Humidifier' >> ON\n"
+        "[S][humidifier]:   Current Humidity: 45%\n"
+        "[S][humidifier]:   Target Humidity: 50%\n"
+        "[S][humidifier]:   Mode: auto"
+    )
+
+
+def test_humidifier_missing_state() -> None:
+    info = HumidifierInfo(name="Humidifier", key=1)
+    state = HumidifierState(key=1, missing_state=True)
+    assert format_state_log(state, info) is None
+
+
+def test_humidifier_unknown_humidity_is_omitted() -> None:
+    info = HumidifierInfo(name="Humidifier", key=1)
+    state = HumidifierState(
+        key=1,
+        on=False,
+        current_humidity=float("nan"),
+        target_humidity=float("nan"),
+    )
+    assert format_state_log(state, info) == "[S][humidifier]: 'Humidifier' >> OFF"
 
 
 def test_text_basic() -> None:

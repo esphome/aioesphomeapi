@@ -64,6 +64,7 @@ from .api_pb2 import (  # type: ignore[attr-defined]
     HomeassistantActionRequest,
     HomeassistantActionResponse,
     HomeAssistantStateResponse,
+    HumidifierCommandRequest,
     InfraredRFReceiveEvent,
     InfraredRFTransmitRawTimingsRequest,
     LightCommandRequest,
@@ -2216,6 +2217,26 @@ class APIClient(APIClientBase):
         req = LockCommandRequest(key=key, command=command, device_id=device_id)
         if code is not None:
             req.code = code
+        self._get_connection().send_message(req)
+
+    def humidifier_command(
+        self,
+        key: int,
+        on: bool | None = None,
+        target_humidity: float | None = None,
+        mode: str | None = None,
+        device_id: int = 0,
+    ) -> None:
+        req = HumidifierCommandRequest(key=key, device_id=device_id)
+        if on is not None:
+            req.has_on = True
+            req.on = on
+        if target_humidity is not None:
+            req.has_target_humidity = True
+            req.target_humidity = target_humidity
+        if mode is not None:
+            req.has_mode = True
+            req.mode = mode
         self._get_connection().send_message(req)
 
     def valve_command(

@@ -73,6 +73,8 @@ from .api_pb2 import (  # type: ignore[attr-defined]
     HomeassistantActionRequest,
     HomeassistantActionResponse,
     HomeAssistantStateResponse,
+    HumidifierCommandRequest,
+    HumidifierStateResponse,
     InfraredRFReceiveEvent,
     InfraredRFTransmitCompleteResponse,
     InfraredRFTransmitRawTimingsRequest,
@@ -89,6 +91,7 @@ from .api_pb2 import (  # type: ignore[attr-defined]
     ListEntitiesDoneResponse,
     ListEntitiesEventResponse,
     ListEntitiesFanResponse,
+    ListEntitiesHumidifierResponse,
     ListEntitiesInfraredResponse,
     ListEntitiesLightResponse,
     ListEntitiesLockResponse,
@@ -597,6 +600,9 @@ MESSAGE_TYPE_TO_PROTO = {
     162: GetYamlResponse,
     163: CrashReportRequest,
     164: CrashReportResponse,
+    165: ListEntitiesHumidifierResponse,
+    166: HumidifierStateResponse,
+    167: HumidifierCommandRequest,
 }
 
 MESSAGE_NUMBER_TO_PROTO = tuple(MESSAGE_TYPE_TO_PROTO.values())
