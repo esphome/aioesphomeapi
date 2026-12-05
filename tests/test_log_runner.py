@@ -26,9 +26,11 @@ from aioesphomeapi.model import (
     ClimateInfo,
     ClimateMode,
     ClimateState,
+    DeviceInfo,
     LogLevel,
     SensorInfo,
     SensorState,
+    SubDeviceInfo,
     WaterHeaterInfo,
     WaterHeaterMode,
     WaterHeaterState,
@@ -384,6 +386,94 @@ async def test_async_run_with_subscribe_states() -> None:
     assert "[S][sensor]:" in text
     assert "'CO2' >> 421 ppm" in text
     assert "\033[0;96m" in text
+
+    await stop()
+
+
+async def test_async_run_state_logs_include_sub_device_names() -> None:
+    """Test synthetic state logs name the sub-device an entity belongs to."""
+    log_messages: list[SubscribeLogsResponse] = []
+    state_callback = None
+
+    cli = MagicMock(spec=APIClient)
+    cli.device_info_and_list_entities = AsyncMock(
+        return_value=(
+            DeviceInfo(
+                devices=[
+                    SubDeviceInfo(device_id=11, name="Heat Meter TW"),
+                    SubDeviceInfo(device_id=22, name="Heat Meter DHW"),
+                ]
+            ),
+            [
+                SensorInfo(
+                    key=1,
+                    name="Power",
+                    device_id=11,
+                    unit_of_measurement="kW",
+                    accuracy_decimals=2,
+                ),
+                SensorInfo(
+                    key=1,
+                    name="Power",
+                    device_id=22,
+                    unit_of_measurement="kW",
+                    accuracy_decimals=2,
+                ),
+                SensorInfo(key=2, name="", device_id=22, accuracy_decimals=0),
+                SensorInfo(key=3, name="Uptime", unit_of_measurement="s"),
+            ],
+            [],
+        )
+    )
+
+    def capture_subscribe_states(cb: object) -> None:
+        nonlocal state_callback
+        state_callback = cb
+
+    cli.subscribe_states = capture_subscribe_states
+
+    on_connect_callback = None
+
+    class MockReconnectLogic(ReconnectLogic):
+        def __init__(self, *, on_connect, **kwargs):  # type: ignore[no-untyped-def]
+            nonlocal on_connect_callback
+            on_connect_callback = on_connect
+
+        async def start(self) -> None:
+            await on_connect_callback()
+
+        async def stop(self) -> None:
+            pass
+
+    with patch("aioesphomeapi.log_runner.ReconnectLogic", MockReconnectLogic):
+        stop = await async_run(
+            cli,
+            log_messages.append,
+            subscribe_states=True,
+        )
+
+    assert state_callback is not None
+    states = [
+        SensorState(key=1, device_id=11, state=4.98),
+        SensorState(key=1, device_id=22, state=0.0),
+        SensorState(key=2, device_id=22, state=7.0),
+        SensorState(key=3, state=60.0),
+    ]
+    # First state per entity is skipped (initial dump)
+    for state in states:
+        state_callback(state)
+    assert len(log_messages) == 0
+
+    for state in states:
+        state_callback(state)
+    texts = [msg.message.decode() for msg in log_messages]
+    assert len(texts) == 4
+    assert "'Heat Meter TW - Power' >> 4.98 kW" in texts[0]
+    assert "'Heat Meter DHW - Power' >> 0.00 kW" in texts[1]
+    # An entity without a name of its own is named after its sub-device
+    assert "'Heat Meter DHW' >> 7" in texts[2]
+    # Entities of the main device keep their plain name
+    assert "'Uptime' >> 60 s" in texts[3]
 
     await stop()
 
