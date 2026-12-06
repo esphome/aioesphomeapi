@@ -371,10 +371,7 @@ def _fill_object_ids_if_needed(
     return entities
 
 
-SUBSCRIBE_STATES_MSG_TYPES = (
-    *SUBSCRIBE_STATES_RESPONSE_TYPES,
-    CameraImageResponse,
-)
+SUBSCRIBE_STATES_MSG_TYPES = (*SUBSCRIBE_STATES_RESPONSE_TYPES, CameraImageResponse)
 
 DEVICE_STATE_MSG_TYPES = (DeviceStateResponse,)
 
