@@ -18,6 +18,7 @@ on:
       pr-number:
         description: Pull request number
         required: true
+        type: number
 
 permissions: {}
 
