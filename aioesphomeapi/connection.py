@@ -267,7 +267,7 @@ def _make_hello_request(
     return HelloRequest(
         client_info=client_info,
         api_version_major=1,
-        api_version_minor=19,
+        api_version_minor=21,
         outgoing_connection_target=outgoing_connection_target,
     )
 
