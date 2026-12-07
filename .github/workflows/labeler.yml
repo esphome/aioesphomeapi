@@ -1,13 +1,77 @@
 name: Add labels
 
+# Labels pull requests by the files they change (.github/labeler.yml).
+#
+# Runs from the "PR event" doorbell workflow (workflow_run), so the write
+# token never meets a fork's code: the labeler reads the changed files from
+# the API and its configuration from main. The hourly schedule catches
+# doorbell runs that were held for approval.
+
 on:
-  - pull_request_target
+  workflow_run:
+    workflows: [PR event]
+    types: [completed]
+  schedule:
+    - cron: "37 * * * *"
+  workflow_dispatch:
+    inputs:
+      pr-number:
+        description: Pull request number
+        required: true
+        type: number
+
+permissions: {}
 
 jobs:
   labeler:
-    permissions:
-      contents: read
-      pull-requests: write
+    name: Label
     runs-on: ubuntu-latest
+    if: >-
+      github.event_name != 'workflow_run'
+      || github.event.workflow_run.event == 'pull_request'
+    permissions:
+      contents: read  # read the labeler configuration
+      pull-requests: write  # add the labels
     steps:
-    - uses: actions/labeler@v7.0.0
+      - name: Find pull requests
+        id: find
+        uses: actions/github-script@v9.0.0
+        env:
+          PR_NUMBER: ${{ inputs.pr-number }}
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const list = (extra) => github.paginate(github.rest.pulls.list, {
+              owner, repo, state: 'open', per_page: 100, ...extra,
+            });
+            let numbers = [];
+            if (context.eventName === 'workflow_dispatch') {
+              numbers = [Number(process.env.PR_NUMBER)];
+            } else if (context.eventName === 'workflow_run') {
+              // A fork's run doesn't name its pull request, so match the head
+              // repository and branch; not the commit, which a later push may
+              // have replaced by the time a queued run starts.
+              const run = context.payload.workflow_run;
+              const head = run.head_repository;
+              if (head) {
+                const branch = `${head.owner.login}:${run.head_branch}`;
+                numbers = (await list({ head: branch }))
+                  .filter(pr => pr.head.repo?.id === head.id)
+                  .map(pr => pr.number);
+              }
+            } else {
+              // Scheduled: everything touched in the last two hours.
+              const since = Date.now() - 2 * 60 * 60 * 1000;
+              numbers = (await list({}))
+                .filter(pr => Date.parse(pr.updated_at) >= since)
+                .map(pr => pr.number);
+            }
+            core.notice(numbers.length
+              ? `Labelling #${numbers.join(', #')}`
+              : 'No open pull request to label');
+            core.setOutput('numbers', numbers.join('\n'));
+      - name: Label
+        if: steps.find.outputs.numbers != ''
+        uses: actions/labeler@v7.0.0
+        with:
+          pr-number: ${{ steps.find.outputs.numbers }}
