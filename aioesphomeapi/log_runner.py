@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import replace
 import logging
 from typing import TYPE_CHECKING, Any
 
@@ -147,12 +148,14 @@ async def _subscribe_entity_states(
     Skips the initial state dump on connect (first state per entity key)
     to avoid flooding the log with all current values.
     """
-    _, entities, _ = await cli.device_info_and_list_entities()
+    device_info, entities, _ = await cli.device_info_and_list_entities()
+    device_names = {device.device_id: device.name for device in device_info.devices}
     # Key by (info_type, device_id, key) so that two entities of different
     # types on the same device sharing an entity key hash (e.g. a climate
     # and a water_heater with the same name) don't overwrite each other.
     entity_info: dict[tuple[type[EntityInfo], int, int], EntityInfo] = {
-        (type(e), e.device_id, e.key): e for e in entities
+        (type(e), e.device_id, e.key): _with_device_name(e, device_names)
+        for e in entities
     }
     # Include type(state) so that two colliding entities each get their own
     # initial-dump skip; otherwise the second entity's first real state would
@@ -188,3 +191,11 @@ async def _subscribe_entity_states(
             on_log(msg)
 
     cli.subscribe_states(on_state)
+
+
+def _with_device_name(info: EntityInfo, device_names: dict[int, str]) -> EntityInfo:
+    """Return info renamed to include its sub-device's name, if it has one."""
+    if not (device_name := device_names.get(info.device_id)):
+        return info
+    name = f"{device_name} - {info.name}" if info.name else device_name
+    return replace(info, name=name)  # type: ignore[type-var]
