@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from typing import TYPE_CHECKING, Any
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from aiohttp import web
@@ -13,13 +13,7 @@ import pytest
 
 from aioesphomeapi import update_manifest
 from aioesphomeapi.model import UpdateState
-from aioesphomeapi.update_manifest import (
-    release_notes_from_manifest,
-    resolve_release_notes,
-)
-
-if TYPE_CHECKING:
-    from collections.abc import Generator
+from aioesphomeapi.update_manifest import resolve_release_notes, summaries_from_manifest
 
 URL = "https://example.invalid/manifest.json"
 MANIFEST = {
@@ -43,33 +37,26 @@ def _state(**kwargs: Any) -> UpdateState:
     return UpdateState(**values)
 
 
-@pytest.fixture(autouse=True)
-def _clear_cache() -> Generator[None]:
-    update_manifest._notes_cache.clear()
-    update_manifest._in_flight.clear()
-    yield
-    # The cache is module-wide; leave none behind for other test modules
-    update_manifest._notes_cache.clear()
-    update_manifest._in_flight.clear()
+async def _settle() -> None:
+    """Let the download task and its done callbacks run."""
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
 
 
 @pytest.mark.parametrize(
-    ("manifest", "chip_family", "notes"),
+    ("manifest", "summaries"),
     [
-        (MANIFEST, "ESP32-S3", "for s3"),
-        (MANIFEST, "ESP32", "for esp32"),
-        (MANIFEST, "ESP8266", ""),
-        ({"builds": [{"chipFamily": "ESP32", "ota": {}}]}, "ESP32", ""),
-        ({"builds": [{"chipFamily": "ESP32", "ota": "x"}]}, "ESP32", ""),
-        ({"builds": [{"chipFamily": "ESP32", "ota": {"summary": 5}}]}, "ESP32", ""),
-        ({"builds": "x"}, "ESP32", ""),
-        ([], "ESP32", ""),
+        (MANIFEST, {"ESP32": "for esp32", "ESP32-S3": "for s3"}),
+        ({"builds": [{"chipFamily": "ESP32", "ota": {}}]}, {}),
+        ({"builds": [{"chipFamily": "ESP32", "ota": "x"}]}, {}),
+        ({"builds": [{"chipFamily": "ESP32", "ota": {"summary": 5}}]}, {}),
+        ({"builds": [{"ota": {"summary": "no chip"}}, "x"]}, {}),
+        ({"builds": "x"}, {}),
+        ([], {}),
     ],
 )
-def test_release_notes_from_manifest(
-    manifest: Any, chip_family: str, notes: str
-) -> None:
-    assert release_notes_from_manifest(manifest, chip_family) == notes
+def test_summaries_from_manifest(manifest: Any, summaries: dict[str, str]) -> None:
+    assert summaries_from_manifest(manifest) == summaries
 
 
 @pytest.mark.parametrize(
@@ -99,8 +86,7 @@ async def test_fetch_sends_the_state_again_and_caches() -> None:
         assert resolve_release_notes(on_state, update_states, state) is state
         # A second state for the same release shares the download
         resolve_release_notes(on_state, update_states, state)
-        await asyncio.sleep(0)
-        await asyncio.sleep(0)
+        await _settle()
         download.assert_awaited_once_with(URL, None, None)
         on_state.assert_called_with(_state(release_summary="for s3"))
 
@@ -128,8 +114,7 @@ async def test_state_newer_than_the_download_is_not_overwritten() -> None:
         # The update was installed: no release is offered any more
         resolve_release_notes(on_state, update_states, _state(manifest_url=""))
         gate.set()
-        await asyncio.sleep(0)
-        await asyncio.sleep(0)
+        await _settle()
     on_state.assert_not_called()
 
 
@@ -145,13 +130,29 @@ async def test_device_id_keeps_entities_apart() -> None:
             resolve_release_notes(on_state, update_states, _state(device_id=device_id))
             for device_id in (1, 2)
         ]
-        await asyncio.sleep(0)
-        await asyncio.sleep(0)
+        await _settle()
     # Each device gets the notes once, either sent again or straight from the cache
     with_notes = [s for s in returned if s.release_summary] + [
         call.args[0] for call in on_state.call_args_list
     ]
     assert sorted(s.device_id for s in with_notes) == [1, 2]
+
+
+async def test_chip_families_share_one_download() -> None:
+    on_state = MagicMock()
+    download = AsyncMock(return_value=(MANIFEST, None, None))
+    with patch.object(update_manifest, "_download_manifest", download):
+        resolve_release_notes(on_state, {}, _state())
+        await _settle()
+        assert resolve_release_notes(
+            on_state, {}, _state(key=2, chip_family="ESP32")
+        ) == _state(key=2, chip_family="ESP32", release_summary="for esp32")
+        # A chip the manifest has no build for gets no notes and no new download
+        assert resolve_release_notes(
+            on_state, {}, _state(key=3, chip_family="ESP8266")
+        ) == _state(key=3, chip_family="ESP8266")
+        await _settle()
+    download.assert_awaited_once()
 
 
 @pytest.mark.parametrize(
@@ -171,8 +172,7 @@ async def test_first_download_fails(
     with patch.object(update_manifest, "_download_manifest", download):
         for _ in range(2):
             resolve_release_notes(on_state, {}, _state())
-            await asyncio.sleep(0)
-            await asyncio.sleep(0)
+            await _settle()
     assert download.await_count == downloads
     assert [call.args[0] for call in on_state.call_args_list] == sent
 
@@ -251,13 +251,14 @@ async def test_cached_notes_are_rechecked_after_the_interval(
         assert download.await_count == 1
 
         # After it, the cached notes are returned at once and checked with the ETag
-        entry = update_manifest._notes_cache[(URL, "ESP32-S3", "2.0.0")]
+        entry = update_manifest._manifest_cache[(URL, "2.0.0")]
         entry.checked -= update_manifest.REVALIDATE_INTERVAL
         assert resolve_release_notes(on_state, update_states, _state()) == _state(
             release_summary="for s3"
         )
-        await asyncio.sleep(0)
-        await asyncio.sleep(0)
+        await _settle()
     download.assert_awaited_with(URL, '"v1"', None)
-    assert update_manifest._notes_cache[(URL, "ESP32-S3", "2.0.0")].notes == notes
+    assert (
+        update_manifest._manifest_cache[(URL, "2.0.0")].summaries["ESP32-S3"] == notes
+    )
     assert [call.args[0] for call in on_state.call_args_list] == sent

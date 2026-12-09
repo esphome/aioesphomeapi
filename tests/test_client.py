@@ -645,7 +645,6 @@ async def test_subscribe_states_fills_release_notes(auth_client: APIClient) -> N
     on_state = MagicMock()
     auth_client.subscribe_states(on_state)
     with (
-        patch.dict(update_manifest_module._notes_cache, clear=True),
         patch.object(
             update_manifest_module,
             "_download_manifest",

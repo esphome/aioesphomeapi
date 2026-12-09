@@ -1,9 +1,4 @@
-"""Release notes for update entities that send their manifest URL instead of the notes.
-
-From API 1.21 a device without MQTT does not keep the release notes in RAM. Its update
-state carries the manifest URL and chip family instead; the notes are read from the
-manifest here and the state is sent to the subscriber again with release_summary set.
-"""
+"""Release notes for update states that carry the manifest URL instead (API 1.21)."""
 
 from __future__ import annotations
 
@@ -31,41 +26,45 @@ MAX_MANIFEST_BYTES = 256 * 1024
 REVALIDATE_INTERVAL = 3600.0
 _CACHE_SIZE = 32
 
+# (manifest_url, latest_version); a new URL or version is a new entry
+_ManifestKey = tuple[str, str]
+
 
 @dataclass(slots=True)
-class _CachedNotes:
-    notes: str
+class _CachedManifest:
+    summaries: dict[str, str]  # chipFamily -> ota.summary
     etag: str | None
     last_modified: str | None
     checked: float  # time.monotonic() of the last download or 304
 
 
-# (manifest_url, chip_family, latest_version) -> notes; a new URL, chip or version is a new entry
-_notes_cache: OrderedDict[tuple[str, str, str], _CachedNotes] = OrderedDict()
-_in_flight: dict[tuple[str, str, str], asyncio.Task[str]] = {}
+_manifest_cache: OrderedDict[_ManifestKey, _CachedManifest] = OrderedDict()
+_in_flight: dict[_ManifestKey, asyncio.Task[dict[str, str]]] = {}
 
 
-def release_notes_from_manifest(manifest: Any, chip_family: str) -> str:
-    """Return ota.summary of the build for chip_family, or "" when there is none."""
+def summaries_from_manifest(manifest: Any) -> dict[str, str]:
+    """Return ota.summary of each build in the manifest, by chipFamily."""
     if not isinstance(manifest, dict) or not isinstance(
         builds := manifest.get("builds"), list
     ):
-        return ""
+        return {}
+    summaries: dict[str, str] = {}
     for build in builds:
-        if isinstance(build, dict) and build.get("chipFamily") == chip_family:
-            ota = build.get("ota")
-            summary = ota.get("summary") if isinstance(ota, dict) else None
-            return summary if isinstance(summary, str) else ""
-    return ""
+        if not isinstance(build, dict) or not isinstance(
+            chip := build.get("chipFamily"), str
+        ):
+            continue
+        ota = build.get("ota")
+        summary = ota.get("summary") if isinstance(ota, dict) else None
+        if isinstance(summary, str) and summary:
+            summaries.setdefault(chip, summary)
+    return summaries
 
 
 async def _download_manifest(
     url: str, etag: str | None, last_modified: str | None
 ) -> tuple[Any, str | None, str | None] | None:
-    """Return the manifest with its ETag and Last-Modified, or None when unchanged (304).
-
-    aiohttp is imported only here, when a manifest is needed.
-    """
+    """Return the manifest with its ETag and Last-Modified, or None when unchanged (304)."""
     import aiohttp  # noqa: PLC0415
 
     headers = {}
@@ -92,9 +91,9 @@ async def _download_manifest(
     return json.loads(body), etag, last_modified
 
 
-async def _fetch_release_notes(cache_key: tuple[str, str, str]) -> str:
-    url, chip_family, _ = cache_key
-    cached = _notes_cache.get(cache_key)
+async def _fetch_summaries(key: _ManifestKey) -> dict[str, str]:
+    url = key[0]
+    cached = _manifest_cache.get(key)
     try:
         result = await _download_manifest(
             url,
@@ -107,51 +106,60 @@ async def _fetch_release_notes(cache_key: tuple[str, str, str]) -> str:
     except Exception as err:  # noqa: BLE001
         _LOGGER.debug("Failed to read release notes from %s: %s", url, err)
         if cached is None:
-            return ""  # not cached, so the next state tries again
+            return {}  # not cached, so the next state tries again
         result = None  # keep the cached notes until the next check
     now = time.monotonic()
     if result is None and cached is not None:
         cached.checked = now
-        return cached.notes
+        return cached.summaries
     manifest, etag, last_modified = result or ({}, None, None)
-    notes = release_notes_from_manifest(manifest, chip_family)
+    summaries = summaries_from_manifest(manifest)
     if cached is not None:
-        cached.notes, cached.etag, cached.last_modified, cached.checked = (
-            notes,
+        cached.summaries, cached.etag, cached.last_modified = (
+            summaries,
             etag,
             last_modified,
-            now,
         )
+        cached.checked = now
     else:
-        _notes_cache[cache_key] = _CachedNotes(notes, etag, last_modified, now)
-        if len(_notes_cache) > _CACHE_SIZE:
-            _notes_cache.popitem(last=False)
-    return notes
+        _manifest_cache[key] = _CachedManifest(summaries, etag, last_modified, now)
+        if len(_manifest_cache) > _CACHE_SIZE:
+            _manifest_cache.popitem(last=False)
+    return summaries
 
 
 def _deliver(
     on_state: Callable[[EntityState], None],
     update_states: dict[tuple[int, int], UpdateState],
     state_key: tuple[int, int],
-    cache_key: tuple[str, str, str],
+    key: _ManifestKey,
+    chip_family: str,
     sent: str,
-    task: asyncio.Task[str],
+    task: asyncio.Task[dict[str, str]],
 ) -> None:
-    if task.cancelled() or (notes := task.result()) == sent or not notes:
+    if task.cancelled():
+        return
+    notes = task.result().get(chip_family, "")
+    if not notes or notes == sent:
         return
     # Send the newest state again, only if it still points at the same release
     current = update_states.get(state_key)
-    if current is None or current.release_summary or _cache_key(current) != cache_key:
+    if (
+        current is None
+        or current.release_summary
+        or _manifest_key(current) != key
+        or current.chip_family != chip_family
+    ):
         return
     on_state(replace(current, release_summary=notes))  # type: ignore[type-var]
 
 
-def _drop_in_flight(cache_key: tuple[str, str, str], _task: asyncio.Task[str]) -> None:
-    _in_flight.pop(cache_key, None)
+def _drop_in_flight(key: _ManifestKey, _task: asyncio.Task[dict[str, str]]) -> None:
+    _in_flight.pop(key, None)
 
 
-def _cache_key(state: UpdateState) -> tuple[str, str, str]:
-    return (state.manifest_url, state.chip_family, state.latest_version)
+def _manifest_key(state: UpdateState) -> _ManifestKey:
+    return (state.manifest_url, state.latest_version)
 
 
 def resolve_release_notes(
@@ -169,21 +177,22 @@ def resolve_release_notes(
         ("https://", "http://")
     ):
         return state
-    cache_key = _cache_key(state)
+    key = _manifest_key(state)
     sent = ""
-    if (cached := _notes_cache.get(cache_key)) is not None:
-        _notes_cache.move_to_end(cache_key)
-        sent = cached.notes
-        if sent:
+    if (cached := _manifest_cache.get(key)) is not None:
+        _manifest_cache.move_to_end(key)
+        if sent := cached.summaries.get(state.chip_family, ""):
             state = replace(state, release_summary=sent)  # type: ignore[type-var]
         if time.monotonic() - cached.checked < REVALIDATE_INTERVAL:
             return state
-    if (task := _in_flight.get(cache_key)) is None:
-        task = create_eager_task(_fetch_release_notes(cache_key))
+    if (task := _in_flight.get(key)) is None:
+        task = create_eager_task(_fetch_summaries(key))
         if not task.done():  # an eager start can finish at once, without aiohttp
-            _in_flight[cache_key] = task
-            task.add_done_callback(partial(_drop_in_flight, cache_key))
+            _in_flight[key] = task
+            task.add_done_callback(partial(_drop_in_flight, key))
     task.add_done_callback(
-        partial(_deliver, on_state, update_states, state_key, cache_key, sent)
+        partial(
+            _deliver, on_state, update_states, state_key, key, state.chip_family, sent
+        )
     )
     return state
