@@ -644,13 +644,22 @@ async def test_subscribe_states_fills_release_notes(auth_client: APIClient) -> N
     send = patch_response_callback(auth_client)
     on_state = MagicMock()
     auth_client.subscribe_states(on_state)
-    with patch.object(
-        update_manifest_module,
-        "_download_manifest",
-        AsyncMock(
-            return_value={
-                "builds": [{"chipFamily": "ESP32-S3", "ota": {"summary": "for s3"}}]
-            }
+    with (
+        patch.dict(update_manifest_module._notes_cache, clear=True),
+        patch.object(
+            update_manifest_module,
+            "_download_manifest",
+            AsyncMock(
+                return_value=(
+                    {
+                        "builds": [
+                            {"chipFamily": "ESP32-S3", "ota": {"summary": "for s3"}}
+                        ]
+                    },
+                    None,
+                    None,
+                )
+            ),
         ),
     ):
         await send(

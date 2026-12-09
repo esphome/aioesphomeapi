@@ -8,10 +8,11 @@ manifest here and the state is sent to the subscriber again with release_summary
 from __future__ import annotations
 
 from collections import OrderedDict
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from functools import partial
 import json
 import logging
+import time
 from typing import TYPE_CHECKING, Any
 
 from .util import create_eager_task
@@ -26,10 +27,21 @@ _LOGGER = logging.getLogger(__name__)
 
 FETCH_TIMEOUT = 30.0
 MAX_MANIFEST_BYTES = 256 * 1024
+# A cached manifest is checked again (a conditional GET) at most this often
+REVALIDATE_INTERVAL = 3600.0
 _CACHE_SIZE = 32
 
-# (manifest_url, chip_family, latest_version) -> release notes
-_notes_cache: OrderedDict[tuple[str, str, str], str] = OrderedDict()
+
+@dataclass(slots=True)
+class _CachedNotes:
+    notes: str
+    etag: str | None
+    last_modified: str | None
+    checked: float  # time.monotonic() of the last download or 304
+
+
+# (manifest_url, chip_family, latest_version) -> notes; a new URL, chip or version is a new entry
+_notes_cache: OrderedDict[tuple[str, str, str], _CachedNotes] = OrderedDict()
 _in_flight: dict[tuple[str, str, str], asyncio.Task[str]] = {}
 
 
@@ -47,15 +59,27 @@ def release_notes_from_manifest(manifest: Any, chip_family: str) -> str:
     return ""
 
 
-async def _download_manifest(url: str) -> Any:
-    """Download and decode the manifest; aiohttp is imported only when it is needed."""
+async def _download_manifest(
+    url: str, etag: str | None, last_modified: str | None
+) -> tuple[Any, str | None, str | None]:
+    """Download and decode the manifest, or return None when it has not changed (304).
+
+    aiohttp is imported only here, when a manifest is needed.
+    """
     import aiohttp  # noqa: PLC0415
 
+    headers = {}
+    if etag is not None:
+        headers["If-None-Match"] = etag
+    if last_modified is not None:
+        headers["If-Modified-Since"] = last_modified
     timeout = aiohttp.ClientTimeout(total=FETCH_TIMEOUT)
     async with (
         aiohttp.ClientSession(timeout=timeout) as session,
-        session.get(url) as resp,
+        session.get(url, headers=headers) as resp,
     ):
+        if resp.status == 304:
+            return None, etag, last_modified
         resp.raise_for_status()
         body = bytearray()
         async for chunk in resp.content.iter_any():
@@ -63,20 +87,35 @@ async def _download_manifest(url: str) -> Any:
             if len(body) > MAX_MANIFEST_BYTES:
                 msg = f"manifest is larger than {MAX_MANIFEST_BYTES} bytes"
                 raise ValueError(msg)
-    return json.loads(body)
+        etag = resp.headers.get("ETag")
+        last_modified = resp.headers.get("Last-Modified")
+    return json.loads(body), etag, last_modified
 
 
 async def _fetch_release_notes(cache_key: tuple[str, str, str]) -> str:
     url, chip_family, _ = cache_key
+    cached = _notes_cache.get(cache_key)
     try:
-        notes = release_notes_from_manifest(await _download_manifest(url), chip_family)
+        manifest, etag, last_modified = await _download_manifest(
+            url,
+            cached.etag if cached else None,
+            cached.last_modified if cached else None,
+        )
     except ImportError:
         _LOGGER.debug("aiohttp is not installed; release notes from %s skipped", url)
-        notes = ""
+        manifest, etag, last_modified = {}, None, None
     except Exception as err:  # noqa: BLE001
         _LOGGER.debug("Failed to read release notes from %s: %s", url, err)
-        return ""  # not cached, so the next state tries again
-    _notes_cache[cache_key] = notes
+        if cached is None:
+            return ""  # not cached, so the next state tries again
+        cached.checked = time.monotonic()  # keep the old notes until the next check
+        return cached.notes
+    if manifest is None and cached is not None:  # 304: unchanged
+        cached.checked = time.monotonic()
+        return cached.notes
+    notes = release_notes_from_manifest(manifest, chip_family)
+    _notes_cache[cache_key] = _CachedNotes(notes, etag, last_modified, time.monotonic())
+    _notes_cache.move_to_end(cache_key)
     if len(_notes_cache) > _CACHE_SIZE:
         _notes_cache.popitem(last=False)
     return notes
@@ -87,9 +126,10 @@ def _deliver(
     update_states: dict[tuple[int, int], UpdateState],
     state_key: tuple[int, int],
     cache_key: tuple[str, str, str],
+    sent: str,
     task: asyncio.Task[str],
 ) -> None:
-    if task.cancelled() or not (notes := task.result()):
+    if task.cancelled() or (notes := task.result()) == sent or not notes:
         return
     # Send the newest state again, only if it still points at the same release
     current = update_states.get(state_key)
@@ -111,7 +151,10 @@ def resolve_release_notes(
     update_states: dict[tuple[int, int], UpdateState],
     state: UpdateState,
 ) -> UpdateState:
-    """Return state with cached release notes, or start a fetch that sends it again with them."""
+    """Return state with cached release notes; download them when missing or due a recheck.
+
+    A download that finds new notes sends the newest state again with them.
+    """
     state_key = (state.key, state.device_id)
     update_states[state_key] = state
     if state.release_summary or not state.manifest_url.startswith(
@@ -119,14 +162,20 @@ def resolve_release_notes(
     ):
         return state
     cache_key = _cache_key(state)
-    if (notes := _notes_cache.get(cache_key)) is not None:
-        return replace(state, release_summary=notes) if notes else state  # type: ignore[type-var]
+    sent = ""
+    if (cached := _notes_cache.get(cache_key)) is not None:
+        _notes_cache.move_to_end(cache_key)
+        sent = cached.notes
+        if sent:
+            state = replace(state, release_summary=sent)  # type: ignore[type-var]
+        if time.monotonic() - cached.checked < REVALIDATE_INTERVAL:
+            return state
     if (task := _in_flight.get(cache_key)) is None:
         task = create_eager_task(_fetch_release_notes(cache_key))
         if not task.done():  # an eager start can finish at once, without aiohttp
             _in_flight[cache_key] = task
             task.add_done_callback(partial(_drop_in_flight, cache_key))
     task.add_done_callback(
-        partial(_deliver, on_state, update_states, state_key, cache_key)
+        partial(_deliver, on_state, update_states, state_key, cache_key, sent)
     )
     return state

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from aiohttp import web
@@ -17,6 +17,9 @@ from aioesphomeapi.update_manifest import (
     release_notes_from_manifest,
     resolve_release_notes,
 )
+
+if TYPE_CHECKING:
+    from collections.abc import Generator
 
 URL = "https://example.invalid/manifest.json"
 MANIFEST = {
@@ -41,7 +44,11 @@ def _state(**kwargs: Any) -> UpdateState:
 
 
 @pytest.fixture(autouse=True)
-def _clear_cache() -> None:
+def _clear_cache() -> Generator[None]:
+    update_manifest._notes_cache.clear()
+    update_manifest._in_flight.clear()
+    yield
+    # The cache is module-wide; leave none behind for other test modules
     update_manifest._notes_cache.clear()
     update_manifest._in_flight.clear()
 
@@ -86,7 +93,7 @@ async def test_no_fetch(state: UpdateState) -> None:
 async def test_fetch_sends_the_state_again_and_caches() -> None:
     on_state = MagicMock()
     update_states: dict[tuple[int, int], UpdateState] = {}
-    download = AsyncMock(return_value=MANIFEST)
+    download = AsyncMock(return_value=(MANIFEST, None, None))
     with patch.object(update_manifest, "_download_manifest", download):
         state = _state()
         assert resolve_release_notes(on_state, update_states, state) is state
@@ -94,7 +101,7 @@ async def test_fetch_sends_the_state_again_and_caches() -> None:
         resolve_release_notes(on_state, update_states, state)
         await asyncio.sleep(0)
         await asyncio.sleep(0)
-        download.assert_awaited_once_with(URL)
+        download.assert_awaited_once_with(URL, None, None)
         on_state.assert_called_with(_state(release_summary="for s3"))
 
         # Later states for the same release come from the cache, with no download
@@ -112,9 +119,9 @@ async def test_state_newer_than_the_download_is_not_overwritten() -> None:
     update_states: dict[tuple[int, int], UpdateState] = {}
     gate = asyncio.Event()
 
-    async def download(url: str) -> Any:
+    async def download(url: str, *_: str | None) -> Any:
         await gate.wait()
-        return MANIFEST
+        return MANIFEST, None, None
 
     with patch.object(update_manifest, "_download_manifest", download):
         resolve_release_notes(on_state, update_states, _state())
@@ -130,7 +137,9 @@ async def test_device_id_keeps_entities_apart() -> None:
     on_state = MagicMock()
     update_states: dict[tuple[int, int], UpdateState] = {}
     with patch.object(
-        update_manifest, "_download_manifest", AsyncMock(return_value=MANIFEST)
+        update_manifest,
+        "_download_manifest",
+        AsyncMock(return_value=(MANIFEST, None, None)),
     ):
         returned = [
             resolve_release_notes(on_state, update_states, _state(device_id=device_id))
@@ -158,7 +167,7 @@ async def test_first_download_fails(
     first_error: Exception, downloads: int, sent: list[UpdateState]
 ) -> None:
     on_state = MagicMock()
-    download = AsyncMock(side_effect=[first_error, MANIFEST])
+    download = AsyncMock(side_effect=[first_error, (MANIFEST, None, None)])
     with patch.object(update_manifest, "_download_manifest", download):
         for _ in range(2):
             resolve_release_notes(on_state, {}, _state())
@@ -176,20 +185,84 @@ async def test_download_manifest() -> None:
             return web.Response(body=b" " * (update_manifest.MAX_MANIFEST_BYTES + 1))
         if request.path == "/missing.json":
             return web.Response(status=404)
-        return web.Response(body=body, content_type="text/plain")
+        if request.headers.get("If-None-Match") == '"v1"':
+            return web.Response(status=304)
+        return web.Response(
+            body=body,
+            content_type="text/plain",
+            headers={"ETag": '"v1"', "Last-Modified": "Wed, 09 Dec 2026 10:00:00 GMT"},
+        )
 
     app = web.Application()
     app.router.add_get("/{name}", handler)
     async with TestServer(app) as server:
-        assert (
-            await update_manifest._download_manifest(
-                str(server.make_url("/manifest.json"))
-            )
-            == MANIFEST
+        url = str(server.make_url("/manifest.json"))
+        assert await update_manifest._download_manifest(url, None, None) == (
+            MANIFEST,
+            '"v1"',
+            "Wed, 09 Dec 2026 10:00:00 GMT",
+        )
+        # Unchanged: 304, no body, the validators are kept
+        assert await update_manifest._download_manifest(url, '"v1"', "x") == (
+            None,
+            '"v1"',
+            "x",
         )
         with pytest.raises(ValueError, match="larger than"):
-            await update_manifest._download_manifest(str(server.make_url("/big.json")))
+            await update_manifest._download_manifest(
+                str(server.make_url("/big.json")), None, None
+            )
         with pytest.raises(Exception, match="404"):
             await update_manifest._download_manifest(
-                str(server.make_url("/missing.json"))
+                str(server.make_url("/missing.json")), None, None
             )
+
+
+@pytest.mark.parametrize(
+    ("recheck", "notes", "sent"),
+    [
+        # Unchanged (304): the cached notes stay, nothing is sent again
+        ((None, '"v1"', None), "for s3", []),
+        # Edited without a version bump: the new notes replace the cached ones
+        (
+            (
+                {"builds": [{"chipFamily": "ESP32-S3", "ota": {"summary": "fixed"}}]},
+                '"v2"',
+                None,
+            ),
+            "fixed",
+            [_state(release_summary="fixed")],
+        ),
+        # The recheck fails: the cached notes stay until the next one
+        (OSError("offline"), "for s3", []),
+    ],
+)
+async def test_cached_notes_are_rechecked_after_the_interval(
+    recheck: Any, notes: str, sent: list[UpdateState]
+) -> None:
+    on_state = MagicMock()
+    update_states: dict[tuple[int, int], UpdateState] = {}
+    download = AsyncMock(side_effect=[(MANIFEST, '"v1"', None), recheck])
+    with patch.object(update_manifest, "_download_manifest", download):
+        resolve_release_notes(on_state, update_states, _state())
+        await asyncio.sleep(0)
+        on_state.reset_mock()
+
+        # Within the interval the cache answers with no request
+        assert resolve_release_notes(on_state, update_states, _state()) == _state(
+            release_summary="for s3"
+        )
+        assert download.await_count == 1
+
+        # After it, the cached notes are returned at once and checked with the ETag
+        entry = update_manifest._notes_cache[(URL, "ESP32-S3", "2.0.0")]
+        entry.checked -= update_manifest.REVALIDATE_INTERVAL
+        assert resolve_release_notes(on_state, update_states, _state()) == _state(
+            release_summary="for s3"
+        )
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+    download.assert_awaited_with(URL, '"v1"', None)
+    assert entry.notes == "for s3"
+    assert update_manifest._notes_cache[(URL, "ESP32-S3", "2.0.0")].notes == notes
+    assert [call.args[0] for call in on_state.call_args_list] == sent
