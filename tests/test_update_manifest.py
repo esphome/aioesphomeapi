@@ -310,3 +310,33 @@ async def test_state_without_a_manifest_is_not_kept() -> None:
         await _settle()
         resolve_release_notes(MagicMock(), update_states, _state(manifest_url=""))
     assert not update_states
+
+
+async def test_oldest_manifest_is_evicted() -> None:
+    download = AsyncMock(return_value=(MANIFEST, None, None))
+    with (
+        patch.object(update_manifest, "_download_manifest", download),
+        patch.object(update_manifest, "_CACHE_SIZE", 1),
+    ):
+        resolve_release_notes(MagicMock(), {}, _state())
+        await _settle()
+        other = "https://example.invalid/other.json"
+        resolve_release_notes(MagicMock(), {}, _state(manifest_url=other))
+        await _settle()
+    assert list(update_manifest._manifest_cache) == [(other, "2.0.0")]
+
+
+async def test_cancelled_download_sends_nothing() -> None:
+    on_state = MagicMock()
+    gate = asyncio.Event()
+
+    async def download(url: str, *_: str | None) -> Any:
+        await gate.wait()
+        return MANIFEST, None, None
+
+    with patch.object(update_manifest, "_download_manifest", download):
+        resolve_release_notes(on_state, {}, _state())
+        task, _ = update_manifest._in_flight[(URL, "2.0.0")]
+        task.cancel()
+        await _settle()
+    on_state.assert_not_called()
