@@ -46,21 +46,28 @@ _in_flight: dict[
 
 
 def summaries_from_manifest(manifest: Any) -> dict[str, str]:
-    """Return ota.summary of each build in the manifest, by chipFamily."""
+    """Return ota.summary of each build in the manifest, by chipFamily.
+
+    The first build of a chip family wins even without notes, as it is the one the device installs.
+    """
     if not isinstance(manifest, dict) or not isinstance(
         builds := manifest.get("builds"), list
     ):
         return {}
     summaries: dict[str, str] = {}
+    seen: set[str] = set()
     for build in builds:
         if not isinstance(build, dict) or not isinstance(
             chip := build.get("chipFamily"), str
         ):
             continue
+        if chip in seen:
+            continue
+        seen.add(chip)
         ota = build.get("ota")
         summary = ota.get("summary") if isinstance(ota, dict) else None
         if isinstance(summary, str) and summary:
-            summaries.setdefault(chip, summary)
+            summaries[chip] = summary
     return summaries
 
 
@@ -94,6 +101,18 @@ async def _download_manifest(
     return json.loads(body), etag, last_modified
 
 
+def _is_manifest_for(manifest: Any, url: str, version: str) -> bool:
+    """Whether manifest is a manifest for version; anything else is retried, not cached."""
+    if not isinstance(manifest, dict) or not isinstance(manifest.get("builds"), list):
+        _LOGGER.debug("%s is not a valid manifest", url)
+        return False
+    if manifest.get("version") != version:
+        # The manifest moved on; the device reports the new release on its next check
+        _LOGGER.debug("Manifest %s is no longer for version %s", url, version)
+        return False
+    return True
+
+
 async def _fetch_summaries(key: _ManifestKey) -> dict[str, str]:
     url = key[0]
     cached = _manifest_cache.get(key)
@@ -105,21 +124,15 @@ async def _fetch_summaries(key: _ManifestKey) -> dict[str, str]:
         )
     except ImportError:
         _LOGGER.debug("aiohttp is not installed; release notes from %s skipped", url)
-        result = ({"version": key[1]}, None, None)
+        result = ({"version": key[1], "builds": []}, None, None)
     except Exception as err:  # noqa: BLE001
         _LOGGER.debug("Failed to read release notes from %s: %s", url, err)
         if cached is None:
             return {}  # not cached, so the next state tries again
         result = None  # keep the cached notes until the next check
-    if (
-        result is not None
-        and isinstance(result[0], dict)
-        and result[0].get("version") != key[1]
-    ):
-        # The manifest moved on to another release; the device reports the new one on its next check
-        _LOGGER.debug("Manifest %s is no longer for version %s", url, key[1])
+    if result is not None and not _is_manifest_for(result[0], url, key[1]):
         if cached is None:
-            return {}
+            return {}  # not cached, so the next state tries again
         result = None
     now = time.monotonic()
     if result is None and cached is not None:
@@ -184,6 +197,18 @@ def resolve_release_notes(
     A download that finds new notes sends the newest state again with them.
     """
     state_key = (state.key, state.device_id)
+    # The device leaves out the manifest while it installs; keep the notes of the release being installed
+    if (
+        state.in_progress
+        and not state.manifest_url
+        and not state.release_summary
+        and (previous := update_states.get(state_key)) is not None
+        and previous.current_version == state.current_version
+        and previous.latest_version == state.latest_version
+    ):
+        state = replace(  # type: ignore[type-var]
+            state, manifest_url=previous.manifest_url, chip_family=previous.chip_family
+        )
     if state.release_summary or not state.manifest_url.startswith(
         ("https://", "http://")
     ):

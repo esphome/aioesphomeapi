@@ -53,6 +53,16 @@ async def _settle() -> None:
         ({"builds": [{"ota": {"summary": "no chip"}}, "x"]}, {}),
         ({"builds": "x"}, {}),
         ([], {}),
+        # The device installs the first build of its chip family, so a later one's notes are not its notes
+        (
+            {
+                "builds": [
+                    {"chipFamily": "ESP32", "ota": {"path": "a.bin"}},
+                    {"chipFamily": "ESP32", "ota": {"summary": "other build"}},
+                ]
+            },
+            {},
+        ),
     ],
 )
 def test_summaries_from_manifest(manifest: Any, summaries: dict[str, str]) -> None:
@@ -162,10 +172,13 @@ async def test_chip_families_share_one_download() -> None:
         (OSError("offline"), 2, [_state(release_summary="for s3")]),
         # Without aiohttp there is nothing to retry
         (ImportError(), 1, []),
+        # Something that is not a manifest is retried like a failed download
+        (([], None, None), 2, [_state(release_summary="for s3")]),
+        (({"version": "2.0.0"}, None, None), 2, [_state(release_summary="for s3")]),
     ],
 )
 async def test_first_download_fails(
-    first_error: Exception, downloads: int, sent: list[UpdateState]
+    first_error: Any, downloads: int, sent: list[UpdateState]
 ) -> None:
     on_state = MagicMock()
     download = AsyncMock(side_effect=[first_error, (MANIFEST, None, None)])
@@ -340,3 +353,33 @@ async def test_cancelled_download_sends_nothing() -> None:
         task.cancel()
         await _settle()
     on_state.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("installing", "notes"),
+    [
+        # Installing the release the notes are for keeps them
+        (_state(manifest_url="", chip_family="", in_progress=True), "for s3"),
+        # A state for another release does not borrow them
+        (
+            _state(
+                manifest_url="",
+                chip_family="",
+                in_progress=True,
+                latest_version="3.0.0",
+            ),
+            "",
+        ),
+    ],
+)
+async def test_notes_kept_while_installing(installing: UpdateState, notes: str) -> None:
+    update_states: dict[tuple[int, int], UpdateState] = {}
+    with patch.object(
+        update_manifest,
+        "_download_manifest",
+        AsyncMock(return_value=(MANIFEST, None, None)),
+    ):
+        resolve_release_notes(MagicMock(), update_states, _state())
+        await _settle()
+        state = resolve_release_notes(MagicMock(), update_states, installing)
+    assert state.release_summary == notes
