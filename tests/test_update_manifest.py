@@ -202,12 +202,8 @@ async def test_download_manifest() -> None:
             '"v1"',
             "Wed, 09 Dec 2026 10:00:00 GMT",
         )
-        # Unchanged: 304, no body, the validators are kept
-        assert await update_manifest._download_manifest(url, '"v1"', "x") == (
-            None,
-            '"v1"',
-            "x",
-        )
+        # Unchanged: 304, no body
+        assert await update_manifest._download_manifest(url, '"v1"', "x") is None
         with pytest.raises(ValueError, match="larger than"):
             await update_manifest._download_manifest(
                 str(server.make_url("/big.json")), None, None
@@ -222,7 +218,7 @@ async def test_download_manifest() -> None:
     ("recheck", "notes", "sent"),
     [
         # Unchanged (304): the cached notes stay, nothing is sent again
-        ((None, '"v1"', None), "for s3", []),
+        (None, "for s3", []),
         # Edited without a version bump: the new notes replace the cached ones
         (
             (
@@ -263,6 +259,5 @@ async def test_cached_notes_are_rechecked_after_the_interval(
         await asyncio.sleep(0)
         await asyncio.sleep(0)
     download.assert_awaited_with(URL, '"v1"', None)
-    assert entry.notes == "for s3"
     assert update_manifest._notes_cache[(URL, "ESP32-S3", "2.0.0")].notes == notes
     assert [call.args[0] for call in on_state.call_args_list] == sent

@@ -61,8 +61,8 @@ def release_notes_from_manifest(manifest: Any, chip_family: str) -> str:
 
 async def _download_manifest(
     url: str, etag: str | None, last_modified: str | None
-) -> tuple[Any, str | None, str | None]:
-    """Download and decode the manifest, or return None when it has not changed (304).
+) -> tuple[Any, str | None, str | None] | None:
+    """Return the manifest with its ETag and Last-Modified, or None when unchanged (304).
 
     aiohttp is imported only here, when a manifest is needed.
     """
@@ -79,7 +79,7 @@ async def _download_manifest(
         session.get(url, headers=headers) as resp,
     ):
         if resp.status == 304:
-            return None, etag, last_modified
+            return None
         resp.raise_for_status()
         body = bytearray()
         async for chunk in resp.content.iter_any():
@@ -96,28 +96,36 @@ async def _fetch_release_notes(cache_key: tuple[str, str, str]) -> str:
     url, chip_family, _ = cache_key
     cached = _notes_cache.get(cache_key)
     try:
-        manifest, etag, last_modified = await _download_manifest(
+        result = await _download_manifest(
             url,
             cached.etag if cached else None,
             cached.last_modified if cached else None,
         )
     except ImportError:
         _LOGGER.debug("aiohttp is not installed; release notes from %s skipped", url)
-        manifest, etag, last_modified = {}, None, None
+        result = ({}, None, None)
     except Exception as err:  # noqa: BLE001
         _LOGGER.debug("Failed to read release notes from %s: %s", url, err)
         if cached is None:
             return ""  # not cached, so the next state tries again
-        cached.checked = time.monotonic()  # keep the old notes until the next check
+        result = None  # keep the cached notes until the next check
+    now = time.monotonic()
+    if result is None and cached is not None:
+        cached.checked = now
         return cached.notes
-    if manifest is None and cached is not None:  # 304: unchanged
-        cached.checked = time.monotonic()
-        return cached.notes
+    manifest, etag, last_modified = result or ({}, None, None)
     notes = release_notes_from_manifest(manifest, chip_family)
-    _notes_cache[cache_key] = _CachedNotes(notes, etag, last_modified, time.monotonic())
-    _notes_cache.move_to_end(cache_key)
-    if len(_notes_cache) > _CACHE_SIZE:
-        _notes_cache.popitem(last=False)
+    if cached is not None:
+        cached.notes, cached.etag, cached.last_modified, cached.checked = (
+            notes,
+            etag,
+            last_modified,
+            now,
+        )
+    else:
+        _notes_cache[cache_key] = _CachedNotes(notes, etag, last_modified, now)
+        if len(_notes_cache) > _CACHE_SIZE:
+            _notes_cache.popitem(last=False)
     return notes
 
 
