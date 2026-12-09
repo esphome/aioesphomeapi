@@ -50,4 +50,4 @@ def bench_state_process_packet(
     Mirrors what ``APIClient.subscribe_states`` does, so the benchmark covers
     the full user-visible path from packet bytes to ``EntityState`` object.
     """
-    return bench_process_packet(msg, msg_type, partial(on_state_msg, noop, {}))
+    return bench_process_packet(msg, msg_type, partial(on_state_msg, noop, {}, {}))

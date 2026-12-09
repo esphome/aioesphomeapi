@@ -27,6 +27,7 @@ from .api_pb2 import (  # type: ignore[attr-defined]
     SerialProxyDataReceived,
     SerialProxyIdentity,
     SubscribeHomeAssistantStateResponse,
+    UpdateStateResponse,
     ZWaveProxyRequest,
 )
 from .connection import ConnectionParams, declares_outgoing_target
@@ -46,6 +47,7 @@ from .model import (
     ZWaveProxyRequest as ZWaveProxyRequestModel,
 )
 from .model_conversions import SUBSCRIBE_STATES_RESPONSE_TYPES
+from .update_manifest import resolve_release_notes
 from .util import build_log_name, create_eager_task
 from .zeroconf import ZeroconfManager
 
@@ -56,6 +58,7 @@ if TYPE_CHECKING:
 
     from .connection import APIConnection
     from .ir_rf_pacing import IrRfTransmitPacing
+    from .model import UpdateState
     from .zeroconf import ZeroconfInstanceType
 
 _LOGGER = logging.getLogger(__name__)
@@ -81,15 +84,19 @@ MAX_CAMERA_FRAME_BYTES = 8 * 1024 * 1024
 MAX_INFLIGHT_CAMERA_KEYS = 4
 
 
-def on_state_msg(
+def on_state_msg(  # noqa: C901
     on_state: Callable[[EntityState], None],
     image_stream: dict[int, bytearray | None],
+    update_states: dict[tuple[int, int], UpdateState],
     msg: message.Message,
 ) -> None:
     """Handle a state message."""
     msg_type = type(msg)
     if (cls := SUBSCRIBE_STATES_RESPONSE_TYPES.get(msg_type)) is not None:
-        on_state(cls.from_pb(msg))
+        state = cls.from_pb(msg)
+        if msg_type is UpdateStateResponse:
+            state = resolve_release_notes(on_state, update_states, state)  # type: ignore[arg-type]
+        on_state(state)
     elif msg_type is CameraImageResponse:
         cam_msg: CameraImageResponse = msg
         msg_key = cam_msg.key

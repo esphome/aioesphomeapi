@@ -263,11 +263,14 @@ def _make_hello_request(
     client_info: str, outgoing_connection_target: bool
 ) -> HelloRequest:
     """Make a HelloRequest."""
+    from importlib.util import find_spec  # noqa: PLC0415
+
     # A False flag has implicit presence and does not serialize
     return HelloRequest(
         client_info=client_info,
         api_version_major=1,
-        api_version_minor=19,
+        # 1.21 tells the device the client reads release notes from the manifest, which needs aiohttp
+        api_version_minor=21 if find_spec("aiohttp") else 20,
         outgoing_connection_target=outgoing_connection_target,
     )
 

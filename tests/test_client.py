@@ -106,6 +106,7 @@ from aioesphomeapi.api_pb2 import (
     TextCommandRequest,
     TimeCommandRequest,
     UpdateCommandRequest,
+    UpdateStateResponse,
     UsbDeviceDescriptor as UsbDeviceDescriptorPb,
     ValveCommandRequest,
     VoiceAssistantAnnounceFinished,
@@ -203,6 +204,7 @@ from aioesphomeapi.model import (
     SerialProxyStatus,
     StoreYamlCapabilities,
     UpdateCommand,
+    UpdateState,
     UserService,
     UserServiceArg,
     UserServiceArgType,
@@ -231,6 +233,7 @@ from aioesphomeapi.model import (
     _zstd_module,
 )
 from aioesphomeapi.reconnect_logic import ReconnectLogic, ReconnectLogicState
+import aioesphomeapi.update_manifest as update_manifest_module
 
 from .common import (
     Estr,
@@ -632,6 +635,53 @@ async def test_subscribe_states(auth_client: APIClient) -> None:
 
     await send(BinarySensorStateResponse())
     on_state.assert_called_once_with(BinarySensorState())
+
+
+URL_MANIFEST = "https://example.invalid/manifest.json"
+
+
+async def test_subscribe_states_fills_release_notes(auth_client: APIClient) -> None:
+    send = patch_response_callback(auth_client)
+    on_state = MagicMock()
+    auth_client.subscribe_states(on_state)
+    with (
+        patch.object(
+            update_manifest_module,
+            "_download_manifest",
+            AsyncMock(
+                return_value=(
+                    {
+                        "version": "2.0.0",
+                        "builds": [
+                            {"chipFamily": "ESP32-S3", "ota": {"summary": "for s3"}}
+                        ],
+                    },
+                    None,
+                    None,
+                )
+            ),
+        ),
+    ):
+        await send(
+            UpdateStateResponse(
+                key=1,
+                latest_version="2.0.0",
+                manifest_url=URL_MANIFEST,
+                chip_family="ESP32-S3",
+            )
+        )
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+    assert on_state.call_args_list[0].args[0] == UpdateState(
+        key=1, latest_version="2.0.0", manifest_url=URL_MANIFEST, chip_family="ESP32-S3"
+    )
+    assert on_state.call_args_list[-1].args[0] == UpdateState(
+        key=1,
+        latest_version="2.0.0",
+        manifest_url=URL_MANIFEST,
+        chip_family="ESP32-S3",
+        release_summary="for s3",
+    )
 
 
 async def test_subscribe_states_camera(auth_client: APIClient) -> None:

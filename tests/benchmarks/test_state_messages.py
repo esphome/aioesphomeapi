@@ -102,7 +102,7 @@ async def test_mixed_state_responses(benchmark: BenchmarkFixture) -> None:
 
     connection = make_connection()
     connection.add_message_callback(
-        partial(on_state_msg, noop, {}),
+        partial(on_state_msg, noop, {}, {}),
         (
             SensorStateResponse,
             BinarySensorStateResponse,

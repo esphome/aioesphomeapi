@@ -1631,6 +1631,9 @@ class UpdateState(EntityState):
     title: str = ""
     release_summary: str = ""
     release_url: str = ""
+    # From API 1.21: set instead of release_summary, which this library then fills from the manifest
+    manifest_url: str = ""
+    chip_family: str = ""
 
 
 # ==================== INFRARED ====================

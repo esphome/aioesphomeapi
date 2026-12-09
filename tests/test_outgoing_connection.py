@@ -281,7 +281,7 @@ def test_make_hello_request_flag() -> None:
     # Cython builds and cannot be imported
     flagged = _make_hello_request("client", True)
     assert flagged.api_version_major == 1
-    assert flagged.api_version_minor == 19
+    assert flagged.api_version_minor == 21
     assert flagged.outgoing_connection_target is True
     round_trip = HelloRequest.FromString(flagged.SerializeToString())
     assert round_trip.outgoing_connection_target is True
@@ -290,6 +290,12 @@ def test_make_hello_request_flag() -> None:
     assert plain.outgoing_connection_target is False
     round_trip = HelloRequest.FromString(plain.SerializeToString())
     assert round_trip.outgoing_connection_target is False
+
+
+def test_make_hello_request_without_aiohttp() -> None:
+    # Without aiohttp the client cannot read release notes from the manifest, so the device keeps them
+    with patch("importlib.util.find_spec", return_value=None):
+        assert _make_hello_request("client", False).api_version_minor == 20
 
 
 async def test_api_client_outgoing_connection_target_param() -> None:
