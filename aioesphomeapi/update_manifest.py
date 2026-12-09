@@ -39,7 +39,10 @@ class _CachedManifest:
 
 
 _manifest_cache: OrderedDict[_ManifestKey, _CachedManifest] = OrderedDict()
-_in_flight: dict[_ManifestKey, asyncio.Task[dict[str, str]]] = {}
+# Download task and the (subscription, entity) pairs it will deliver to
+_in_flight: dict[
+    _ManifestKey, tuple[asyncio.Task[dict[str, str]], set[tuple[int, tuple[int, int]]]]
+] = {}
 
 
 def summaries_from_manifest(manifest: Any) -> dict[str, str]:
@@ -102,12 +105,22 @@ async def _fetch_summaries(key: _ManifestKey) -> dict[str, str]:
         )
     except ImportError:
         _LOGGER.debug("aiohttp is not installed; release notes from %s skipped", url)
-        result = ({}, None, None)
+        result = ({"version": key[1]}, None, None)
     except Exception as err:  # noqa: BLE001
         _LOGGER.debug("Failed to read release notes from %s: %s", url, err)
         if cached is None:
             return {}  # not cached, so the next state tries again
         result = None  # keep the cached notes until the next check
+    if (
+        result is not None
+        and isinstance(result[0], dict)
+        and result[0].get("version") != key[1]
+    ):
+        # The manifest moved on to another release; the device reports the new one on its next check
+        _LOGGER.debug("Manifest %s is no longer for version %s", url, key[1])
+        if cached is None:
+            return {}
+        result = None
     now = time.monotonic()
     if result is None and cached is not None:
         cached.checked = now
@@ -139,8 +152,7 @@ def _deliver(
 ) -> None:
     if task.cancelled():
         return
-    notes = task.result().get(chip_family, "")
-    if not notes or notes == sent:
+    if (notes := task.result().get(chip_family, "")) == sent:
         return
     # Send the newest state again, only if it still points at the same release
     current = update_states.get(state_key)
@@ -172,11 +184,12 @@ def resolve_release_notes(
     A download that finds new notes sends the newest state again with them.
     """
     state_key = (state.key, state.device_id)
-    update_states[state_key] = state
     if state.release_summary or not state.manifest_url.startswith(
         ("https://", "http://")
     ):
+        update_states.pop(state_key, None)
         return state
+    update_states[state_key] = state
     key = _manifest_key(state)
     sent = ""
     if (cached := _manifest_cache.get(key)) is not None:
@@ -185,11 +198,18 @@ def resolve_release_notes(
             state = replace(state, release_summary=sent)  # type: ignore[type-var]
         if time.monotonic() - cached.checked < REVALIDATE_INTERVAL:
             return state
-    if (task := _in_flight.get(key)) is None:
+    if (pending := _in_flight.get(key)) is None:
         task = create_eager_task(_fetch_summaries(key))
+        delivering: set[tuple[int, tuple[int, int]]] = set()
         if not task.done():  # an eager start can finish at once, without aiohttp
-            _in_flight[key] = task
+            _in_flight[key] = (task, delivering)
             task.add_done_callback(partial(_drop_in_flight, key))
+    else:
+        task, delivering = pending
+    # One delivery per subscription and entity; it sends whatever state is newest when the task ends
+    if (target := (id(update_states), state_key)) in delivering:
+        return state
+    delivering.add(target)
     task.add_done_callback(
         partial(
             _deliver, on_state, update_states, state_key, key, state.chip_family, sent

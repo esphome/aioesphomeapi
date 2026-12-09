@@ -79,13 +79,13 @@ def _bench(
 async def test_sensor_unguarded(benchmark: BenchmarkFixture) -> None:
     """Baseline: sensor update, no per-site try/except (current behavior)."""
     msg = SensorStateResponse(key=12345678, state=23.456, missing_state=False)
-    benchmark(_bench(msg, 25, partial(on_state_msg, noop, {})))
+    benchmark(_bench(msg, 25, partial(on_state_msg, noop, {}, {})))
 
 
 async def test_sensor_guarded(benchmark: BenchmarkFixture) -> None:
     """Sensor update with per-site try/except around the user callback."""
     msg = SensorStateResponse(key=12345678, state=23.456, missing_state=False)
-    benchmark(_bench(msg, 25, _guarded(partial(on_state_msg, noop, {}))))
+    benchmark(_bench(msg, 25, _guarded(partial(on_state_msg, noop, {}, {}))))
 
 
 async def test_climate_unguarded(benchmark: BenchmarkFixture) -> None:
@@ -106,7 +106,7 @@ async def test_climate_unguarded(benchmark: BenchmarkFixture) -> None:
         current_humidity=45.0,
         target_humidity=50.0,
     )
-    benchmark(_bench(msg, 47, partial(on_state_msg, noop, {})))
+    benchmark(_bench(msg, 47, partial(on_state_msg, noop, {}, {})))
 
 
 async def test_climate_guarded(benchmark: BenchmarkFixture) -> None:
@@ -127,7 +127,7 @@ async def test_climate_guarded(benchmark: BenchmarkFixture) -> None:
         current_humidity=45.0,
         target_humidity=50.0,
     )
-    benchmark(_bench(msg, 47, _guarded(partial(on_state_msg, noop, {}))))
+    benchmark(_bench(msg, 47, _guarded(partial(on_state_msg, noop, {}, {}))))
 
 
 async def test_raw_ble_advs_unguarded(benchmark: BenchmarkFixture) -> None:
@@ -160,10 +160,10 @@ async def test_sensor_multi_handler_unguarded(benchmark: BenchmarkFixture) -> No
     msg = SensorStateResponse(key=12345678, state=23.456, missing_state=False)
     connection = make_connection()
     connection.add_message_callback(
-        partial(on_state_msg, noop, {}), (SensorStateResponse,)
+        partial(on_state_msg, noop, {}, {}), (SensorStateResponse,)
     )
     connection.add_message_callback(
-        partial(on_state_msg, noop, {}), (SensorStateResponse,)
+        partial(on_state_msg, noop, {}, {}), (SensorStateResponse,)
     )
     data = msg.SerializeToString()
     benchmark(partial(connection.process_packet, 25, data))
@@ -174,10 +174,10 @@ async def test_sensor_multi_handler_guarded(benchmark: BenchmarkFixture) -> None
     msg = SensorStateResponse(key=12345678, state=23.456, missing_state=False)
     connection = make_connection()
     connection.add_message_callback(
-        _guarded(partial(on_state_msg, noop, {})), (SensorStateResponse,)
+        _guarded(partial(on_state_msg, noop, {}, {})), (SensorStateResponse,)
     )
     connection.add_message_callback(
-        _guarded(partial(on_state_msg, noop, {})), (SensorStateResponse,)
+        _guarded(partial(on_state_msg, noop, {}, {})), (SensorStateResponse,)
     )
     data = msg.SerializeToString()
     benchmark(partial(connection.process_packet, 25, data))

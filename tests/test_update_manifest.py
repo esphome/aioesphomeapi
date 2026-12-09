@@ -222,26 +222,33 @@ async def test_download_manifest() -> None:
         # Edited without a version bump: the new notes replace the cached ones
         (
             (
-                {"builds": [{"chipFamily": "ESP32-S3", "ota": {"summary": "fixed"}}]},
+                {
+                    "version": "2.0.0",
+                    "builds": [{"chipFamily": "ESP32-S3", "ota": {"summary": "fixed"}}],
+                },
                 '"v2"',
                 None,
             ),
             "fixed",
             [_state(release_summary="fixed")],
         ),
+        # Notes removed without a version bump: the state is sent again without them
+        (({"version": "2.0.0", "builds": []}, None, None), None, [_state()]),
+        # The manifest moved on to another release: the cached notes stay
+        (({**MANIFEST, "version": "3.0.0"}, None, None), "for s3", []),
         # The recheck fails: the cached notes stay until the next one
         (OSError("offline"), "for s3", []),
     ],
 )
 async def test_cached_notes_are_rechecked_after_the_interval(
-    recheck: Any, notes: str, sent: list[UpdateState]
+    recheck: Any, notes: str | None, sent: list[UpdateState]
 ) -> None:
     on_state = MagicMock()
     update_states: dict[tuple[int, int], UpdateState] = {}
     download = AsyncMock(side_effect=[(MANIFEST, '"v1"', None), recheck])
     with patch.object(update_manifest, "_download_manifest", download):
         resolve_release_notes(on_state, update_states, _state())
-        await asyncio.sleep(0)
+        await _settle()
         on_state.reset_mock()
 
         # Within the interval the cache answers with no request
@@ -258,7 +265,48 @@ async def test_cached_notes_are_rechecked_after_the_interval(
         )
         await _settle()
     download.assert_awaited_with(URL, '"v1"', None)
-    assert (
-        update_manifest._manifest_cache[(URL, "2.0.0")].summaries["ESP32-S3"] == notes
-    )
+    summaries = update_manifest._manifest_cache[(URL, "2.0.0")].summaries
+    assert summaries.get("ESP32-S3") == notes
     assert [call.args[0] for call in on_state.call_args_list] == sent
+
+
+async def test_manifest_for_another_release_is_not_cached() -> None:
+    on_state = MagicMock()
+    download = AsyncMock(return_value=({**MANIFEST, "version": "3.0.0"}, None, None))
+    with patch.object(update_manifest, "_download_manifest", download):
+        resolve_release_notes(on_state, {}, _state())
+        await _settle()
+    on_state.assert_not_called()
+    assert not update_manifest._manifest_cache
+
+
+async def test_one_delivery_per_entity_while_downloading() -> None:
+    on_state = MagicMock()
+    update_states: dict[tuple[int, int], UpdateState] = {}
+    gate = asyncio.Event()
+
+    async def download(url: str, *_: str | None) -> Any:
+        await gate.wait()
+        return MANIFEST, None, None
+
+    with patch.object(update_manifest, "_download_manifest", download):
+        for _ in range(3):
+            resolve_release_notes(on_state, update_states, _state())
+        # The same entity on another subscription gets its own delivery
+        resolve_release_notes(on_state, {}, _state())
+        gate.set()
+        await _settle()
+    assert on_state.call_count == 2
+
+
+async def test_state_without_a_manifest_is_not_kept() -> None:
+    update_states: dict[tuple[int, int], UpdateState] = {}
+    with patch.object(
+        update_manifest,
+        "_download_manifest",
+        AsyncMock(return_value=(MANIFEST, None, None)),
+    ):
+        resolve_release_notes(MagicMock(), update_states, _state())
+        await _settle()
+        resolve_release_notes(MagicMock(), update_states, _state(manifest_url=""))
+    assert not update_states

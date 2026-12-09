@@ -651,9 +651,10 @@ async def test_subscribe_states_fills_release_notes(auth_client: APIClient) -> N
             AsyncMock(
                 return_value=(
                     {
+                        "version": "2.0.0",
                         "builds": [
                             {"chipFamily": "ESP32-S3", "ota": {"summary": "for s3"}}
-                        ]
+                        ],
                     },
                     None,
                     None,
