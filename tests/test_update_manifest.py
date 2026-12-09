@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from typing import TYPE_CHECKING, Any
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from aiohttp import web
@@ -17,9 +17,6 @@ from aioesphomeapi.update_manifest import (
     release_notes_from_manifest,
     resolve_release_notes,
 )
-
-if TYPE_CHECKING:
-    from collections.abc import Generator
 
 URL = "https://example.invalid/manifest.json"
 MANIFEST = {
@@ -44,10 +41,7 @@ def _state(**kwargs: Any) -> UpdateState:
 
 
 @pytest.fixture(autouse=True)
-def _clear_cache() -> Generator[None]:
-    update_manifest._notes_cache.clear()
-    update_manifest._in_flight.clear()
-    yield
+def _clear_cache() -> None:
     update_manifest._notes_cache.clear()
     update_manifest._in_flight.clear()
 
@@ -138,38 +132,40 @@ async def test_device_id_keeps_entities_apart() -> None:
     with patch.object(
         update_manifest, "_download_manifest", AsyncMock(return_value=MANIFEST)
     ):
-        resolve_release_notes(on_state, update_states, _state(device_id=1))
-        resolve_release_notes(on_state, update_states, _state(device_id=2))
+        returned = [
+            resolve_release_notes(on_state, update_states, _state(device_id=device_id))
+            for device_id in (1, 2)
+        ]
         await asyncio.sleep(0)
         await asyncio.sleep(0)
-    assert {call.args[0].device_id for call in on_state.call_args_list} == {1, 2}
+    # Each device gets the notes once, either sent again or straight from the cache
+    with_notes = [s for s in returned if s.release_summary] + [
+        call.args[0] for call in on_state.call_args_list
+    ]
+    assert sorted(s.device_id for s in with_notes) == [1, 2]
 
 
-async def test_failed_download_is_retried_on_the_next_state() -> None:
+@pytest.mark.parametrize(
+    ("first_error", "downloads", "sent"),
+    [
+        # A failed download is not cached, so the next state downloads again
+        (OSError("offline"), 2, [_state(release_summary="for s3")]),
+        # Without aiohttp there is nothing to retry
+        (ImportError(), 1, []),
+    ],
+)
+async def test_first_download_fails(
+    first_error: Exception, downloads: int, sent: list[UpdateState]
+) -> None:
     on_state = MagicMock()
-    download = AsyncMock(side_effect=[OSError("offline"), MANIFEST])
+    download = AsyncMock(side_effect=[first_error, MANIFEST])
     with patch.object(update_manifest, "_download_manifest", download):
-        resolve_release_notes(on_state, {}, _state())
-        await asyncio.sleep(0)
-        await asyncio.sleep(0)
-        on_state.assert_not_called()
-        resolve_release_notes(on_state, {}, _state())
-        await asyncio.sleep(0)
-        await asyncio.sleep(0)
-    assert download.await_count == 2
-    on_state.assert_called_once_with(_state(release_summary="for s3"))
-
-
-async def test_without_aiohttp_nothing_is_sent_or_retried() -> None:
-    on_state = MagicMock()
-    download = AsyncMock(side_effect=ImportError)
-    with patch.object(update_manifest, "_download_manifest", download):
-        resolve_release_notes(on_state, {}, _state())
-        await asyncio.sleep(0)
-        await asyncio.sleep(0)
-        assert resolve_release_notes(on_state, {}, _state()) == _state()
-    download.assert_awaited_once()
-    on_state.assert_not_called()
+        for _ in range(2):
+            resolve_release_notes(on_state, {}, _state())
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+    assert download.await_count == downloads
+    assert [call.args[0] for call in on_state.call_args_list] == sent
 
 
 async def test_download_manifest() -> None:

@@ -44,7 +44,6 @@ from .model import (
     InfraredRFReceiveEvent as InfraredRFReceiveEventModel,
     SerialProxyDataReceived as SerialProxyDataReceivedModel,
     SerialProxyIdentity as SerialProxyIdentityModel,
-    UpdateState,
     ZWaveProxyRequest as ZWaveProxyRequestModel,
 )
 from .model_conversions import SUBSCRIBE_STATES_RESPONSE_TYPES
@@ -59,6 +58,7 @@ if TYPE_CHECKING:
 
     from .connection import APIConnection
     from .ir_rf_pacing import IrRfTransmitPacing
+    from .model import UpdateState
     from .zeroconf import ZeroconfInstanceType
 
 _LOGGER = logging.getLogger(__name__)

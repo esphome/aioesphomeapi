@@ -7,7 +7,6 @@ manifest here and the state is sent to the subscriber again with release_summary
 
 from __future__ import annotations
 
-import asyncio
 from collections import OrderedDict
 from dataclasses import replace
 from functools import partial
@@ -15,7 +14,10 @@ import json
 import logging
 from typing import TYPE_CHECKING, Any
 
+from .util import create_eager_task
+
 if TYPE_CHECKING:
+    import asyncio
     from collections.abc import Callable
 
     from .model import EntityState, UpdateState
@@ -74,8 +76,6 @@ async def _fetch_release_notes(cache_key: tuple[str, str, str]) -> str:
     except Exception as err:  # noqa: BLE001
         _LOGGER.debug("Failed to read release notes from %s: %s", url, err)
         return ""  # not cached, so the next state tries again
-    finally:
-        _in_flight.pop(cache_key, None)
     _notes_cache[cache_key] = notes
     if len(_notes_cache) > _CACHE_SIZE:
         _notes_cache.popitem(last=False)
@@ -98,6 +98,10 @@ def _deliver(
     on_state(replace(current, release_summary=notes))  # type: ignore[type-var]
 
 
+def _drop_in_flight(cache_key: tuple[str, str, str], _task: asyncio.Task[str]) -> None:
+    _in_flight.pop(cache_key, None)
+
+
 def _cache_key(state: UpdateState) -> tuple[str, str, str]:
     return (state.manifest_url, state.chip_family, state.latest_version)
 
@@ -110,16 +114,18 @@ def resolve_release_notes(
     """Return state with cached release notes, or start a fetch that sends it again with them."""
     state_key = (state.key, state.device_id)
     update_states[state_key] = state
-    if state.release_summary or not state.manifest_url:
-        return state
-    if not state.manifest_url.startswith(("https://", "http://")):
+    if state.release_summary or not state.manifest_url.startswith(
+        ("https://", "http://")
+    ):
         return state
     cache_key = _cache_key(state)
     if (notes := _notes_cache.get(cache_key)) is not None:
         return replace(state, release_summary=notes) if notes else state  # type: ignore[type-var]
     if (task := _in_flight.get(cache_key)) is None:
-        task = asyncio.get_running_loop().create_task(_fetch_release_notes(cache_key))
-        _in_flight[cache_key] = task
+        task = create_eager_task(_fetch_release_notes(cache_key))
+        if not task.done():  # an eager start can finish at once, without aiohttp
+            _in_flight[cache_key] = task
+            task.add_done_callback(partial(_drop_in_flight, cache_key))
     task.add_done_callback(
         partial(_deliver, on_state, update_states, state_key, cache_key)
     )
