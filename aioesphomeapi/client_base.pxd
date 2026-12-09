@@ -14,6 +14,8 @@ cdef bint TYPE_CHECKING
 
 cdef object CameraImageResponse, CameraState
 
+cdef object UpdateStateResponse, resolve_release_notes
+
 cdef object HomeassistantServiceCall
 
 cdef object BluetoothLEAdvertisement

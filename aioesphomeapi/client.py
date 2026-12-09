@@ -773,7 +773,7 @@ class APIClient(APIClientBase):
         """Subscribe to state updates."""
         self._get_connection().send_message_callback_response(
             SubscribeStatesRequest(),
-            partial(on_state_msg, on_state, {}),
+            partial(on_state_msg, on_state, {}, {}),
             SUBSCRIBE_STATES_MSG_TYPES,
         )
 
@@ -1908,7 +1908,7 @@ class APIClient(APIClientBase):
 
         # Register callbacks first to avoid missing any messages
         connection.add_message_callback(
-            partial(on_state_msg, on_state, {}),
+            partial(on_state_msg, on_state, {}, {}),
             SUBSCRIBE_STATES_MSG_TYPES,
         )
         connection.add_message_callback(
