@@ -55,6 +55,8 @@ class _CachedManifest:
 # The last download of each manifest URL, revalidated with a conditional GET on every check
 _manifest_cache: OrderedDict[str, _CachedManifest] = OrderedDict()
 _cache_lock = threading.Lock()
+# URLs whose last check failed, oldest first: a lasting failure is a warning once, then debug
+_failing: OrderedDict[str, None] = OrderedDict()
 # Keyed by event loop too: a task can only be awaited on its own loop
 _in_flight: dict[
     tuple[asyncio.AbstractEventLoop, str], asyncio.Task[_CachedManifest | None]
@@ -147,7 +149,9 @@ async def answer_update_check(
     """
     url = request.manifest_url
     if not url.startswith(("https://", "http://")):
-        _LOGGER.debug("Update manifest URL %s is not http or https", url_for_log(url))
+        _log_failure(
+            url, "Update manifest URL %s is not http or https", url_for_log(url)
+        )
         return None, ""
     # Shielded: the download is shared with other checks of the same URL
     if (manifest := await asyncio.shield(_start_fetch(url))) is None:
@@ -183,10 +187,12 @@ async def answer_update_check(
     if request.want_summary:
         reply.release_summary = build.summary
         if reply.ByteSize() > MAX_REPLY_BYTES:
+            # Empty, so the device downloads the manifest itself and keeps the notes it wants
             _LOGGER.debug(
-                "Release notes in %s are too long for the device", url_for_log(url)
+                "Release notes in %s are too long to send to the device",
+                url_for_log(url),
             )
-            reply.release_summary = ""  # the device does without the notes
+            return None, ""
     if reply.ByteSize() > MAX_REPLY_BYTES:
         _LOGGER.warning(
             "Update manifest %s has fields too long for the device", url_for_log(url)
@@ -201,19 +207,23 @@ async def _download_manifest(
     """Return the manifest with its ETag and Last-Modified, or None when unchanged (304)."""
     import aiohttp  # noqa: PLC0415
 
-    headers = {}
+    # Not compressed: the size cap must hold for the body as it is parsed
+    headers = {"Accept-Encoding": "identity"}
     if etag is not None:
         headers["If-None-Match"] = etag
     if last_modified is not None:
         headers["If-Modified-Since"] = last_modified
     timeout = aiohttp.ClientTimeout(total=FETCH_TIMEOUT)
     async with (
-        aiohttp.ClientSession(timeout=timeout) as session,
+        aiohttp.ClientSession(timeout=timeout, auto_decompress=False) as session,
         session.get(url, headers=headers) as resp,
     ):
         if resp.status == 304:
             return None
         resp.raise_for_status()
+        if resp.headers.get("Content-Encoding", "identity").lower() != "identity":
+            msg = "manifest is compressed although identity was asked for"
+            raise ValueError(msg)
         body = bytearray()
         async for chunk in resp.content.iter_any():
             body += chunk
@@ -284,9 +294,10 @@ async def _fetch(url: str) -> _CachedManifest | None:
             cached.etag if cached else None,
             cached.last_modified if cached else None,
         )
+    # The device downloads the manifest itself after an empty answer
     except aiohttp.ClientResponseError as err:
-        # The device downloads the manifest itself after an empty answer
-        _LOGGER.warning(
+        _log_failure(
+            url,
             "Failed to download update manifest %s: HTTP %s",
             url_for_log(url),
             err.status,
@@ -294,14 +305,16 @@ async def _fetch(url: str) -> _CachedManifest | None:
         return None
     # Before ValueError: aiohttp.InvalidURL is both, and its message holds the full URL
     except (aiohttp.ClientError, TimeoutError, OSError) as err:
-        _LOGGER.debug(
+        _log_failure(
+            url,
             "Failed to download update manifest %s: %s",
             url_for_log(url),
             type(err).__name__,
         )
         return None
-    except ValueError as err:  # too large, or not JSON
-        _LOGGER.warning(
+    except ValueError as err:  # too large, compressed, or not JSON
+        _log_failure(
+            url,
             "Failed to read update manifest %s: %s",
             url_for_log(url),
             safe_label_str(str(err), _MAX_LOG_LEN),
@@ -314,6 +327,7 @@ async def _fetch(url: str) -> _CachedManifest | None:
         )
         return None
     with _cache_lock:  # the cache is shared by the event loops of all threads
+        _failing.pop(url, None)
         if result is None:  # unchanged
             if cached is None:
                 _LOGGER.warning(
@@ -329,6 +343,17 @@ async def _fetch(url: str) -> _CachedManifest | None:
         if len(_manifest_cache) > _CACHE_SIZE:
             _manifest_cache.popitem(last=False)
         return entry
+
+
+def _log_failure(url: str, msg: str, *args: Any) -> None:
+    """Log a failed check of url as a warning, or at debug while it keeps failing."""
+    with _cache_lock:
+        repeated = url in _failing
+        _failing[url] = None
+        _failing.move_to_end(url)
+        if len(_failing) > _CACHE_SIZE:
+            _failing.popitem(last=False)
+    _LOGGER.log(logging.DEBUG if repeated else logging.WARNING, msg, *args)
 
 
 def _drop_in_flight(

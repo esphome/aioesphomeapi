@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import gzip
 import json
 import sys
 from typing import Any
@@ -201,15 +202,22 @@ async def test_cancelled_check_keeps_the_shared_download() -> None:
 
 
 @pytest.mark.parametrize(
-    ("summary", "reply"),
+    ("summary", "want_summary", "answer"),
     [
-        # Too long for the device: sent without the notes
-        ("x" * update_manifest.MAX_REPLY_BYTES, _answer(release_summary="")),
-        ("short", _answer(release_summary="short")),
+        # Notes the device wants but cannot take: no answer, so it downloads them itself
+        ("x" * update_manifest.MAX_REPLY_BYTES, True, NO_ANSWER),
+        # Notes the device does not want are not sent, however long
+        (
+            "x" * update_manifest.MAX_REPLY_BYTES,
+            False,
+            (_answer(release_summary=""), "x" * update_manifest.MAX_REPLY_BYTES),
+        ),
+        ("short", True, (_answer(release_summary="short"), "short")),
     ],
+    ids=["too-long-wanted", "too-long-not-wanted", "short"],
 )
 async def test_notes_too_long_for_the_device(
-    summary: str, reply: UpdateCheckResultRequest
+    summary: str, want_summary: bool, answer: Any
 ) -> None:
     manifest = {
         **MANIFEST,
@@ -227,7 +235,7 @@ async def test_notes_too_long_for_the_device(
     }
     download = AsyncMock(return_value=(manifest, None, None))
     with patch.object(update_manifest, "_download_manifest", download):
-        assert await answer_update_check(_check()) == (reply, summary)
+        assert await answer_update_check(_check(want_summary=want_summary)) == answer
 
 
 async def test_answer_too_long_for_the_device() -> None:
@@ -252,7 +260,15 @@ async def test_oldest_manifest_is_evicted() -> None:
 async def test_download_manifest() -> None:
     body = json.dumps(MANIFEST).encode()
 
+    encodings: list[str | None] = []
+
     async def handler(request: web.Request) -> web.Response:
+        encodings.append(request.headers.get("Accept-Encoding"))
+        if request.path == "/gzip.json":
+            # Sent compressed even though identity was asked for
+            return web.Response(
+                body=gzip.compress(body), headers={"Content-Encoding": "gzip"}
+            )
         if request.path == "/big.json":
             return web.Response(body=b" " * (update_manifest.MAX_MANIFEST_BYTES + 1))
         if request.path == "/missing.json":
@@ -284,6 +300,12 @@ async def test_download_manifest() -> None:
             await update_manifest._download_manifest(
                 str(server.make_url("/missing.json")), None, None
             )
+        # Not decompressed: a small compressed body could expand past the size cap
+        with pytest.raises(ValueError, match="compressed"):
+            await update_manifest._download_manifest(
+                str(server.make_url("/gzip.json")), None, None
+            )
+    assert set(encodings) == {"identity"}
 
 
 async def test_unexpected_error_is_logged(caplog: pytest.LogCaptureFixture) -> None:
@@ -305,33 +327,32 @@ async def test_unchanged_first_download_is_logged(
 
 
 @pytest.mark.parametrize(
-    ("error", "level", "text"),
+    ("error", "text"),
     [
-        (
-            aiohttp.ClientResponseError(MagicMock(), (), status=404),
-            "WARNING",
-            "HTTP 404",
-        ),
-        (json.JSONDecodeError("bad", "", 0), "WARNING", "bad"),
-        (aiohttp.ClientConnectionError(), "DEBUG", "ClientConnectionError"),
+        (aiohttp.ClientResponseError(MagicMock(), (), status=404), "HTTP 404"),
+        (json.JSONDecodeError("bad", "", 0), "bad"),
+        (aiohttp.ClientConnectionError(), "ClientConnectionError"),
         # Both a ClientError and a ValueError, with the full URL in its message
         (
             aiohttp.InvalidURL("https://user:secret@example.invalid/x?token=abc"),
-            "DEBUG",
             "InvalidURL",
         ),
     ],
 )
 async def test_download_errors_logged(
-    caplog: pytest.LogCaptureFixture, error: Exception, level: str, text: str
+    caplog: pytest.LogCaptureFixture, error: Exception, text: str
 ) -> None:
     caplog.set_level("DEBUG", logger=update_manifest.__name__)
     url = "https://user:secret@example.invalid/manifest.json?token=abc"
-    download = AsyncMock(side_effect=error)
+    # Fails twice, works, then fails again
+    download = AsyncMock(side_effect=[error, error, (MANIFEST, None, None), error])
     with patch.object(update_manifest, "_download_manifest", download):
-        await answer_update_check(_check(manifest_url=url))
-    (record,) = (r for r in caplog.records if r.name == update_manifest.__name__)
-    assert record.levelname == level
+        for _ in range(4):
+            await answer_update_check(_check(manifest_url=url))
+    records = [r for r in caplog.records if r.name == update_manifest.__name__]
+    # A lasting failure is a warning once; it is again after a success
+    assert [r.levelname for r in records] == ["WARNING", "DEBUG", "WARNING"]
+    record = records[0]
     assert text in record.getMessage()
     assert "https://example.invalid/manifest.json" in record.getMessage()
     assert "secret" not in caplog.text
