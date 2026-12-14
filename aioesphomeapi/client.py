@@ -2389,8 +2389,9 @@ class APIClient(APIClientBase):
                 url_for_log(msg.manifest_url),
             )
         finally:
-            checks.finish(msg.manifest_url)
+            # The reply first: the device waits for it
             self._send_update_check_reply(connection, checks, msg, reply)
+            checks.finish(msg.manifest_url)
 
     def _send_update_check_reply(
         self,

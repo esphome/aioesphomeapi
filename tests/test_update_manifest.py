@@ -136,15 +136,61 @@ async def test_no_answer(request_: UpdateCheckRequest, manifest: Any) -> None:
         assert await answer_update_check(request_) == NO_ANSWER
 
 
+def _levels(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [r.levelname for r in caplog.records if r.name == update_manifest.__name__]
+
+
 async def test_unusable_manifest_logged_once_per_chip_family(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
+    caplog.set_level("DEBUG", logger=update_manifest.__name__)
     download = AsyncMock(side_effect=[(MANIFEST, '"v1"', None), None, None])
     with patch.object(update_manifest, "_download_manifest", download):
         for _ in range(2):
             await answer_update_check(_check(chip_family="ESP8266"))
         await answer_update_check(_check(chip_family="RP2040"))
-    assert caplog.text.count("has no name, version, or build") == 2
+    assert _levels(caplog) == ["WARNING", "DEBUG", "WARNING"]
+    assert caplog.text.count("no build for") == 3
+
+
+async def test_invalid_manifest_logged_once_while_it_stays(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level("DEBUG", logger=update_manifest.__name__)
+    download = AsyncMock(
+        side_effect=[
+            ({"builds": "x"}, '"v1"', None),
+            None,
+            (MANIFEST, None, None),
+            ([], None, None),
+        ]
+    )
+    with patch.object(update_manifest, "_download_manifest", download):
+        for _ in range(4):
+            await answer_update_check(_check())
+    # Kept for its validators, so the unchanged one is not downloaded again; a warning again
+    # after an answer
+    assert _levels(caplog) == ["WARNING", "DEBUG", "WARNING"]
+    assert caplog.text.count("is not a valid manifest") == 3
+
+
+async def test_ota_field_that_is_not_text(caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level("DEBUG", logger=update_manifest.__name__)
+    manifest = {
+        **MANIFEST,
+        "builds": [
+            {
+                "chipFamily": "ESP32-S3",
+                "ota": {"path": "b.bin", "md5": "bb", "summary": 5},
+            }
+        ],
+    }
+    download = AsyncMock(return_value=(manifest, None, None))
+    with patch.object(update_manifest, "_download_manifest", download):
+        reply, summary = await answer_update_check(_check())
+    assert reply is not None
+    assert summary == ""
+    assert "has an ota summary that is not text" in caplog.text
 
 
 async def test_every_check_revalidates() -> None:
@@ -242,7 +288,7 @@ async def test_answer_too_long_for_the_device() -> None:
     manifest = {**MANIFEST, "name": "x" * update_manifest.MAX_REPLY_BYTES}
     download = AsyncMock(return_value=(manifest, None, None))
     with patch.object(update_manifest, "_download_manifest", download):
-        assert await answer_update_check(_check()) == NO_ANSWER
+        assert await answer_update_check(_check(want_summary=False)) == NO_ANSWER
 
 
 async def test_oldest_manifest_is_evicted() -> None:
@@ -264,6 +310,8 @@ async def test_download_manifest() -> None:
 
     async def handler(request: web.Request) -> web.Response:
         encodings.append(request.headers.get("Accept-Encoding"))
+        if request.path == "/redirect.json":
+            return web.Response(status=302, headers={"Location": "/manifest.json"})
         if request.path == "/gzip.json":
             # Sent compressed even though identity was asked for
             return web.Response(
@@ -305,6 +353,10 @@ async def test_download_manifest() -> None:
             await update_manifest._download_manifest(
                 str(server.make_url("/gzip.json")), None, None
             )
+        # A redirected manifest keeps no validators: next time it may lead elsewhere
+        assert await update_manifest._download_manifest(
+            str(server.make_url("/redirect.json")), None, None
+        ) == (MANIFEST, None, None)
     assert set(encodings) == {"identity"}
 
 
@@ -440,3 +492,12 @@ def test_answers_kept_are_capped() -> None:
     checks.forget(1, 0)
     checks.forget(1, 0)
     assert checks.summary(1, 0, "2.0.0") == ""
+
+
+async def test_failing_urls_kept_are_capped(caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level("DEBUG", logger=update_manifest.__name__)
+    with patch.object(update_manifest, "_CACHE_SIZE", 1):
+        for url in ("ftp://a/m.json", "ftp://b/m.json", "ftp://a/m.json"):
+            await answer_update_check(_check(manifest_url=url))
+    # The first URL was dropped by the second, so its next failure is a warning again
+    assert _levels(caplog) == ["WARNING", "WARNING", "WARNING"]

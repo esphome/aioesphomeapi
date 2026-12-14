@@ -841,6 +841,24 @@ async def test_empty_answer_forgets_the_notes(
     assert on_state.call_args.args[0].release_summary == ""
 
 
+async def test_update_check_reply_sent_before_cleanup(auth_client: APIClient) -> None:
+    send = _subscribe(auth_client, MagicMock())
+    with (
+        patch(
+            "aioesphomeapi.client.answer_update_check",
+            AsyncMock(return_value=(None, "")),
+        ),
+        patch.object(
+            update_manifest_module.UpdateChecks, "finish", side_effect=KeyError
+        ),
+    ):
+        auth_client._connection.process_packet(
+            165, _update_check_request().SerializeToString()
+        )
+        await asyncio.gather(*auth_client._background_tasks, return_exceptions=True)
+    send.assert_called_once_with(UpdateCheckResultRequest(key=1, device_id=2))
+
+
 async def test_update_check_reply_send_error_is_logged(
     auth_client: APIClient, caplog: pytest.LogCaptureFixture
 ) -> None:

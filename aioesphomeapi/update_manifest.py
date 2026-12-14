@@ -156,25 +156,30 @@ async def answer_update_check(
     # Shielded: the download is shared with other checks of the same URL
     if (manifest := await asyncio.shield(_start_fetch(url))) is None:
         return None, ""
+    if not manifest.version:
+        _log_failure(
+            url, "Update manifest %s is not a valid manifest", url_for_log(url)
+        )
+        return None, ""
     chip_family = request.chip_family
     build = manifest.builds.get(chip_family)
     # The device needs these, as from its own download
-    if (
-        not manifest.version
-        or manifest.name is None
-        or build is None
-        or not build.path
-        or not build.md5
-    ):
-        # Bounded, as the chip families come from the devices
-        if chip_family not in manifest.warned and len(manifest.warned) < _MAX_WARNED:
+    if manifest.name is None or build is None or not build.path or not build.md5:
+        # A warning once per chip family of this download, bounded as they come from devices
+        first = (
+            chip_family not in manifest.warned and len(manifest.warned) < _MAX_WARNED
+        )
+        if first:
             manifest.warned.add(chip_family)
-            _LOGGER.warning(
-                "Update manifest %s has no name, version, or build for %s with an ota path and md5",
-                url_for_log(url),
-                safe_label_str(chip_family, _MAX_LOG_LEN),
-            )
+        _LOGGER.log(
+            logging.WARNING if first else logging.DEBUG,
+            "Update manifest %s has no name, or no build for %s with an ota path and md5",
+            url_for_log(url),
+            safe_label_str(chip_family, _MAX_LOG_LEN),
+        )
         return None, ""
+    with _cache_lock:
+        _failing.pop(url, None)
     reply = UpdateCheckResultRequest(
         key=request.key,
         device_id=request.device_id,
@@ -230,17 +235,28 @@ async def _download_manifest(
             if len(body) > MAX_MANIFEST_BYTES:
                 msg = f"manifest is larger than {MAX_MANIFEST_BYTES} bytes"
                 raise ValueError(msg)
-        etag = resp.headers.get("ETag")
-        last_modified = resp.headers.get("Last-Modified")
+        # A redirect may lead elsewhere next time, where the same validators could
+        # match another resource, so a redirected manifest is downloaded in full
+        if resp.history:
+            etag = last_modified = None
+        else:
+            etag = resp.headers.get("ETag")
+            last_modified = resp.headers.get("Last-Modified")
     return json.loads(body), etag, last_modified
 
 
-def _ota_field(ota: Any, name: str) -> str:
-    value = ota.get(name) if isinstance(ota, dict) else None
-    return value if isinstance(value, str) else ""
+def _ota_field(ota: Any, name: str, url: str) -> str:
+    if not isinstance(ota, dict) or (value := ota.get(name)) is None:
+        return ""
+    if isinstance(value, str):
+        return value
+    _LOGGER.debug(
+        "Update manifest %s has an ota %s that is not text", url_for_log(url), name
+    )
+    return ""
 
 
-def _builds_from_manifest(manifest: dict[str, Any]) -> dict[str, _Build]:
+def _builds_from_manifest(manifest: dict[str, Any], url: str) -> dict[str, _Build]:
     """Return the build of each chip family in the manifest.
 
     The first build of a chip family wins, as it is the one the device installs.
@@ -254,18 +270,18 @@ def _builds_from_manifest(manifest: dict[str, Any]) -> dict[str, _Build]:
         ):
             ota = build.get("ota")
             chosen[chip] = _Build(
-                _ota_field(ota, "path"),
-                _ota_field(ota, "md5"),
-                _ota_field(ota, "release_url"),
-                _ota_field(ota, "summary"),
+                _ota_field(ota, "path", url),
+                _ota_field(ota, "md5", url),
+                _ota_field(ota, "release_url", url),
+                _ota_field(ota, "summary", url),
             )
     return chosen
 
 
 def _parse_manifest(
-    manifest: Any, etag: str | None, last_modified: str | None
+    url: str, manifest: Any, etag: str | None, last_modified: str | None
 ) -> _CachedManifest:
-    # Kept even when not valid, so a check of an unchanged manifest is a 304 that logs nothing new
+    # Kept even when not valid, so an unchanged one is a 304 and not downloaded again
     if (
         not isinstance(manifest, dict)
         or not isinstance(manifest.get("builds"), list)
@@ -276,7 +292,7 @@ def _parse_manifest(
     return _CachedManifest(
         version,
         name if isinstance(name, str) else None,
-        _builds_from_manifest(manifest),
+        _builds_from_manifest(manifest, url),
         etag,
         last_modified,
     )
@@ -327,7 +343,6 @@ async def _fetch(url: str) -> _CachedManifest | None:
         )
         return None
     with _cache_lock:  # the cache is shared by the event loops of all threads
-        _failing.pop(url, None)
         if result is None:  # unchanged
             if cached is None:
                 _LOGGER.warning(
@@ -338,7 +353,7 @@ async def _fetch(url: str) -> _CachedManifest | None:
             elif url in _manifest_cache:
                 _manifest_cache.move_to_end(url)
             return cached
-        entry = _manifest_cache[url] = _parse_manifest(*result)
+        entry = _manifest_cache[url] = _parse_manifest(url, *result)
         _manifest_cache.move_to_end(url)
         if len(_manifest_cache) > _CACHE_SIZE:
             _manifest_cache.popitem(last=False)
