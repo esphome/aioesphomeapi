@@ -17,6 +17,8 @@ from .api_pb2 import UpdateCheckResultRequest  # type: ignore[attr-defined]
 from .util import create_eager_task
 
 if TYPE_CHECKING:
+    from aiohttp import ClientResponse
+
     from .api_pb2 import UpdateCheckRequest  # type: ignore[attr-defined]
 
 _LOGGER = logging.getLogger(__name__)
@@ -223,26 +225,39 @@ async def _download_manifest(
         aiohttp.ClientSession(timeout=timeout, auto_decompress=False) as session,
         session.get(url, headers=headers) as resp,
     ):
-        if resp.status == 304:
+        if resp.status != 304:
+            body = await _read_body(resp)
+            # A redirect may lead elsewhere next time, where the same validators could
+            # match another resource, so a redirected manifest is downloaded in full
+            if resp.history:
+                return json.loads(body), None, None
+            return (
+                json.loads(body),
+                resp.headers.get("ETag"),
+                resp.headers.get("Last-Modified"),
+            )
+        if not resp.history:
             return None
-        resp.raise_for_status()
-        if resp.headers.get("Content-Encoding", "identity").lower() != "identity":
-            msg = "manifest is compressed although identity was asked for"
+    # The validators were for the URL itself, not where it now redirects
+    if etag is None and last_modified is None:
+        msg = "redirected to a not modified answer without asking"
+        raise ValueError(msg)
+    return await _download_manifest(url, None, None)
+
+
+async def _read_body(resp: ClientResponse) -> bytearray:
+    """Return the body of a successful, uncompressed response, up to MAX_MANIFEST_BYTES."""
+    resp.raise_for_status()
+    if resp.headers.get("Content-Encoding", "identity").lower() != "identity":
+        msg = "manifest is compressed although identity was asked for"
+        raise ValueError(msg)
+    body = bytearray()
+    async for chunk in resp.content.iter_any():
+        body += chunk
+        if len(body) > MAX_MANIFEST_BYTES:
+            msg = f"manifest is larger than {MAX_MANIFEST_BYTES} bytes"
             raise ValueError(msg)
-        body = bytearray()
-        async for chunk in resp.content.iter_any():
-            body += chunk
-            if len(body) > MAX_MANIFEST_BYTES:
-                msg = f"manifest is larger than {MAX_MANIFEST_BYTES} bytes"
-                raise ValueError(msg)
-        # A redirect may lead elsewhere next time, where the same validators could
-        # match another resource, so a redirected manifest is downloaded in full
-        if resp.history:
-            etag = last_modified = None
-        else:
-            etag = resp.headers.get("ETag")
-            last_modified = resp.headers.get("Last-Modified")
-    return json.loads(body), etag, last_modified
+    return body
 
 
 def _ota_field(ota: Any, name: str, url: str) -> str:
@@ -336,10 +351,13 @@ async def _fetch(url: str) -> _CachedManifest | None:
             safe_label_str(str(err), _MAX_LOG_LEN),
         )
         return None
-    except Exception:
+    except Exception:  # noqa: BLE001
         # Logged here: the shared download may have no check left waiting for it
-        _LOGGER.exception(
-            "Unexpected error downloading update manifest %s", url_for_log(url)
+        _log_failure(
+            url,
+            "Unexpected error downloading update manifest %s",
+            url_for_log(url),
+            traceback=True,
         )
         return None
     with _cache_lock:  # the cache is shared by the event loops of all threads
@@ -360,15 +378,23 @@ async def _fetch(url: str) -> _CachedManifest | None:
         return entry
 
 
-def _log_failure(url: str, msg: str, *args: Any) -> None:
-    """Log a failed check of url as a warning, or at debug while it keeps failing."""
+def _log_failure(url: str, msg: str, *args: Any, traceback: bool = False) -> None:
+    """Log a failed check of url as a warning, or at debug while it keeps failing.
+
+    With traceback, the first one carries the current exception's traceback.
+    """
     with _cache_lock:
         repeated = url in _failing
         _failing[url] = None
         _failing.move_to_end(url)
         if len(_failing) > _CACHE_SIZE:
             _failing.popitem(last=False)
-    _LOGGER.log(logging.DEBUG if repeated else logging.WARNING, msg, *args)
+    _LOGGER.log(
+        logging.DEBUG if repeated else logging.WARNING,
+        msg,
+        *args,
+        exc_info=traceback and not repeated,
+    )
 
 
 def _drop_in_flight(

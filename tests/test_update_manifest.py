@@ -312,6 +312,10 @@ async def test_download_manifest() -> None:
         encodings.append(request.headers.get("Accept-Encoding"))
         if request.path == "/redirect.json":
             return web.Response(status=302, headers={"Location": "/manifest.json"})
+        if request.path == "/redirect-unchanged.json":
+            return web.Response(status=302, headers={"Location": "/unchanged.json"})
+        if request.path == "/unchanged.json":
+            return web.Response(status=304)
         if request.path == "/gzip.json":
             # Sent compressed even though identity was asked for
             return web.Response(
@@ -357,15 +361,31 @@ async def test_download_manifest() -> None:
         assert await update_manifest._download_manifest(
             str(server.make_url("/redirect.json")), None, None
         ) == (MANIFEST, None, None)
+        # A 304 after a redirect does not validate the URL's own cached copy: asked again
+        assert await update_manifest._download_manifest(
+            str(server.make_url("/redirect.json")), '"v1"', None
+        ) == (MANIFEST, None, None)
+        with pytest.raises(ValueError, match="not modified"):
+            await update_manifest._download_manifest(
+                str(server.make_url("/redirect-unchanged.json")), None, None
+            )
     assert set(encodings) == {"identity"}
 
 
 async def test_unexpected_error_is_logged(caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level("DEBUG", logger=update_manifest.__name__)
     download = AsyncMock(side_effect=RuntimeError("bug"))
     with patch.object(update_manifest, "_download_manifest", download):
         # Logged by the shared download itself, which may have no check left waiting
-        assert await answer_update_check(_check()) == NO_ANSWER
-    assert "Unexpected error downloading update manifest" in caplog.text
+        for _ in range(2):
+            assert await answer_update_check(_check()) == NO_ANSWER
+    records = [r for r in caplog.records if r.name == update_manifest.__name__]
+    # A traceback the first time, then debug while it keeps failing
+    assert [(r.levelname, bool(r.exc_info)) for r in records] == [
+        ("WARNING", True),
+        ("DEBUG", False),
+    ]
+    assert "Unexpected error downloading update manifest" in records[0].getMessage()
 
 
 async def test_unchanged_first_download_is_logged(
