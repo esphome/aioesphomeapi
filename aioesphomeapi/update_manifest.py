@@ -56,20 +56,19 @@ def aiohttp_available() -> bool:
 
 async def answer_update_check(
     request: UpdateCheckRequest,
-) -> tuple[UpdateCheckResultRequest, str]:
+) -> tuple[UpdateCheckResultRequest | None, str]:
     """Return the reply to an update check and the release notes of its build.
 
-    The reply has no latest_version when the check failed, and release notes only when the
-    device asked for them.
+    The reply is None when the check failed, and has release notes only when the device
+    asked for them.
     """
-    reply = UpdateCheckResultRequest(key=request.key, device_id=request.device_id)
     url = request.manifest_url
     if not url.startswith(("https://", "http://")):
         _LOGGER.debug("Update manifest URL %s is not http or https", url)
-        return reply, ""
+        return None, ""
     # Shielded: the download is shared with other checks of the same URL
     if (manifest := await asyncio.shield(_start_fetch(url))) is None:
-        return reply, ""
+        return None, ""
     chip_family = request.chip_family
     build = manifest.builds.get(chip_family)
     # The device needs these, as from its own download
@@ -87,21 +86,23 @@ async def answer_update_check(
                 url,
                 chip_family,
             )
-        return reply, ""
-    reply.latest_version = manifest.version
-    reply.title = manifest.name
-    reply.firmware_url = build.path  # the device resolves a relative path
-    reply.md5 = build.md5
-    reply.release_url = build.release_url
+        return None, ""
+    reply = UpdateCheckResultRequest(
+        key=request.key,
+        device_id=request.device_id,
+        latest_version=manifest.version,
+        title=manifest.name,
+        firmware_url=build.path,  # the device resolves a relative path
+        md5=build.md5,
+        release_url=build.release_url,
+    )
     if request.want_summary:
         reply.release_summary = build.summary
         if reply.ByteSize() > MAX_REPLY_BYTES:
             reply.release_summary = ""  # the device does without the notes
     if reply.ByteSize() > MAX_REPLY_BYTES:
         _LOGGER.warning("Update manifest %s has fields too long for the device", url)
-        return UpdateCheckResultRequest(
-            key=request.key, device_id=request.device_id
-        ), ""
+        return None, ""
     return reply, build.summary
 
 
@@ -192,7 +193,7 @@ async def _fetch(url: str) -> _CachedManifest | None:
             cached.last_modified if cached else None,
         )
     except Exception as err:  # noqa: BLE001
-        # The device shows the failed check as a warning
+        # The device downloads the manifest itself after an empty answer
         _LOGGER.debug("Failed to download update manifest %s: %s", url, err)
         return None
     if result is None:  # unchanged

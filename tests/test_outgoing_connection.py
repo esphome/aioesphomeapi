@@ -296,9 +296,7 @@ def test_make_hello_request_flag() -> None:
 def test_make_hello_request_without_aiohttp() -> None:
     # Without aiohttp the client cannot check manifests for the device
     with patch("aioesphomeapi.connection.aiohttp_available", return_value=False):
-        hello = _make_hello_request("client", False)
-    assert hello.api_version_minor == 20
-    assert hello.client_features == 0
+        assert _make_hello_request("client", False).client_features == 0
 
 
 async def test_api_client_outgoing_connection_target_param() -> None:

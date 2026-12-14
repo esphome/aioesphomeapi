@@ -148,6 +148,7 @@ from .core import (
     BluetoothConnectionDroppedError,
     BluetoothConnectionParamsAPIError,
     BluetoothGATTAPIError,
+    ConnectionNotEstablishedAPIError,
     TimeoutAPIError,
     to_human_readable_address,
     to_human_readable_gatt_error,
@@ -2384,11 +2385,10 @@ class APIClient(APIClientBase):
         answers: dict[tuple[int, int], tuple[str, str]],
         msg: UpdateCheckRequest,
     ) -> None:
-        # The device waits for an answer, so every path sends one; an empty one says "could not check"
-        reply = UpdateCheckResultRequest(key=msg.key, device_id=msg.device_id)
+        reply: UpdateCheckResultRequest | None = None
         try:
             reply, summary = await answer_update_check(msg)
-            if reply.latest_version:
+            if reply is not None:
                 answers[(msg.key, msg.device_id)] = (reply.latest_version, summary)
         except Exception:
             _LOGGER.exception(
@@ -2397,9 +2397,13 @@ class APIClient(APIClientBase):
                 msg.manifest_url,
             )
         finally:
-            if connection.is_connected:
+            # The device waits for an answer, so every path sends one; an empty one says
+            # "could not check". It may ask before the connection finishes, after the hello.
+            if reply is None:
+                reply = UpdateCheckResultRequest(key=msg.key, device_id=msg.device_id)
+            try:
                 connection.send_message(reply)
-            else:
+            except ConnectionNotEstablishedAPIError:
                 _LOGGER.debug(
                     "%s: Disconnected before answering the update check of %s",
                     self.log_name,

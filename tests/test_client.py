@@ -63,6 +63,7 @@ from aioesphomeapi.api_pb2 import (
     ExecuteServiceResponse as ExecuteServiceResponsePb,
     FanCommandRequest,
     GetYamlResponse,
+    HelloResponse,
     HomeassistantActionRequest,
     HomeassistantActionResponse,
     HomeAssistantStateResponse,
@@ -206,7 +207,6 @@ from aioesphomeapi.model import (
     SerialProxyStatus,
     StoreYamlCapabilities,
     UpdateCommand,
-    UpdateState,
     UserService,
     UserServiceArg,
     UserServiceArgType,
@@ -663,12 +663,19 @@ def _update_check_request(**kwargs: Any) -> UpdateCheckRequest:
     return UpdateCheckRequest(**values)
 
 
-def _subscribe(auth_client: APIClient, on_state: Callable[..., None]) -> MagicMock:
+def _subscribe(
+    auth_client: APIClient, on_state: Callable[..., None], combined: bool = False
+) -> MagicMock:
     """Answer checks and subscribe to states with sending patched out; return send_message."""
     send = patch_send(auth_client)
     auth_client._connection.send_messages = MagicMock()
     auth_client._answer_update_checks_on(auth_client._connection)
-    auth_client.subscribe_states(on_state)
+    if combined:
+        auth_client.subscribe_home_assistant_states_and_services(
+            on_state, MagicMock(), MagicMock()
+        )
+    else:
+        auth_client.subscribe_states(on_state)
     return send
 
 
@@ -678,20 +685,45 @@ async def _answer_check(auth_client: APIClient, request: UpdateCheckRequest) -> 
 
 
 @pytest.mark.parametrize("has_aiohttp", [True, False])
-async def test_update_checks_answered_on_every_connection(has_aiohttp: bool) -> None:
-    client = APIClient("host", 1234, None)
-    answer = AsyncMock(return_value=(UpdateCheckResultRequest(), ""))
+async def test_update_checks_answered_before_the_hello(
+    resolve_host: AsyncMock,
+    aiohappyeyeballs_start_connection: MagicMock,
+    has_aiohttp: bool,
+) -> None:
+    loop = asyncio.get_running_loop()
+    transport = MagicMock()
+    connected = asyncio.Event()
+    client = APIClient(address="mydevice.local", port=6052, password=None)
+    reply = UpdateCheckResultRequest(key=1, device_id=2, latest_version="2.0.0")
+    answer = AsyncMock(return_value=(reply, ""))
     with (
+        patch.object(
+            loop,
+            "create_connection",
+            side_effect=partial(_create_mock_transport_protocol, transport, connected),
+        ),
+        patch("aioesphomeapi.client.APIConnection", PatchableAPIConnection),
         patch("aioesphomeapi.client.aiohttp_available", return_value=has_aiohttp),
         patch("aioesphomeapi.client.answer_update_check", answer),
     ):
-        # Registered with the connection, before its hello: the device may ask right after
-        # its HelloResponse, and no state subscription is needed
-        connection = client._create_connection(None, True)
-        connection.process_packet(165, _update_check_request().SerializeToString())
+        connect_task = asyncio.create_task(connect_client(client, login=False))
+        await connected.wait()
+        # The device asks right after its HelloResponse, before the connection finishes
+        client._connection._frame_helper.data_received(
+            generate_plaintext_packet(
+                HelloResponse(api_version_major=1, api_version_minor=21, name="fake")
+            )
+            + generate_plaintext_packet(_update_check_request())
+        )
         await asyncio.gather(*client._background_tasks)
+        await connect_task
+    written = b"".join(
+        part for call in transport.writelines.call_args_list for part in call.args[0]
+    )
     # Without aiohttp the hello does not offer, so the device does not ask
+    assert (reply.SerializeToString() in written) is has_aiohttp
     assert answer.await_count == int(has_aiohttp)
+    await client.disconnect(force=True)
 
 
 @pytest.mark.parametrize(
@@ -716,23 +748,21 @@ async def test_update_check_request_answered(
         )
         # The download does not hold up the connection
         send.assert_not_called()
-        connection.is_connected = connected
+        if not connected:
+            send.side_effect = ConnectionNotEstablishedAPIError("closed")
         gate.set()
         await asyncio.gather(*auth_client._background_tasks)
-    if connected:
-        send.assert_called_once_with(
-            UpdateCheckResultRequest(
-                key=1,
-                device_id=2,
-                latest_version="2.0.0",
-                title="Device",
-                firmware_url="fw.bin",
-                md5="aa",
-                release_summary="notes" if want_summary else "",
-            )
+    send.assert_called_once_with(
+        UpdateCheckResultRequest(
+            key=1,
+            device_id=2,
+            latest_version="2.0.0",
+            title="Device",
+            firmware_url="fw.bin",
+            md5="aa",
+            release_summary="notes" if want_summary else "",
         )
-    else:
-        send.assert_not_called()
+    )
 
 
 async def test_update_check_error_still_answered(
@@ -771,11 +801,16 @@ async def test_update_check_error_still_answered(
         (False, UpdateStateResponse(key=1, device_id=2, latest_version="2.0.0"), ""),
     ],
 )
+@pytest.mark.parametrize("combined", [False, True])
 async def test_update_state_notes_from_the_check_answer(
-    auth_client: APIClient, answered: bool, state: UpdateStateResponse, notes: str
+    auth_client: APIClient,
+    combined: bool,
+    answered: bool,
+    state: UpdateStateResponse,
+    notes: str,
 ) -> None:
     on_state = MagicMock()
-    _subscribe(auth_client, on_state)
+    _subscribe(auth_client, on_state, combined)
     download = AsyncMock(return_value=(UPDATE_CHECK_MANIFEST, None, None))
     with patch.object(update_manifest_module, "_download_manifest", download):
         if answered:
@@ -783,30 +818,6 @@ async def test_update_state_notes_from_the_check_answer(
     auth_client._connection.process_packet(117, state.SerializeToString())
     on_state.assert_called_once()
     assert on_state.call_args.args[0].release_summary == notes
-
-
-async def test_update_state_notes_on_the_combined_subscription(
-    auth_client: APIClient,
-) -> None:
-    patch_send(auth_client)
-    auth_client._connection.send_messages = MagicMock()
-    auth_client._answer_update_checks_on(auth_client._connection)
-    on_state = MagicMock()
-    auth_client.subscribe_home_assistant_states_and_services(
-        on_state, MagicMock(), MagicMock()
-    )
-    download = AsyncMock(return_value=(UPDATE_CHECK_MANIFEST, None, None))
-    with patch.object(update_manifest_module, "_download_manifest", download):
-        await _answer_check(auth_client, _update_check_request())
-    auth_client._connection.process_packet(
-        117,
-        UpdateStateResponse(
-            key=1, device_id=2, latest_version="2.0.0"
-        ).SerializeToString(),
-    )
-    on_state.assert_called_once_with(
-        UpdateState(key=1, device_id=2, latest_version="2.0.0", release_summary="notes")
-    )
 
 
 async def test_subscribe_states_camera(auth_client: APIClient) -> None:

@@ -268,8 +268,7 @@ def _make_hello_request(
     return HelloRequest(
         client_info=client_info,
         api_version_major=1,
-        # Checking update manifests for the device (1.21) needs aiohttp
-        api_version_minor=21 if aiohttp_available() else 20,
+        api_version_minor=21,
         outgoing_connection_target=outgoing_connection_target,
         client_features=ClientFeature.UPDATE_CHECKS if aiohttp_available() else 0,
     )

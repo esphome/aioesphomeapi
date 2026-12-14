@@ -39,7 +39,7 @@ MANIFEST = {
         {"chipFamily": "ESP32-S3", "ota": {"path": "c.bin", "md5": "cc"}},
     ],
 }
-NO_ANSWER = UpdateCheckResultRequest(key=5, device_id=7)
+NO_ANSWER = (None, "")
 
 
 def _check(**kwargs: Any) -> UpdateCheckRequest:
@@ -125,7 +125,7 @@ async def test_no_answer(request_: UpdateCheckRequest, manifest: Any) -> None:
     else:
         download = AsyncMock(return_value=(manifest, None, None))
     with patch.object(update_manifest, "_download_manifest", download):
-        assert await answer_update_check(request_) == (NO_ANSWER, "")
+        assert await answer_update_check(request_) == NO_ANSWER
 
 
 async def test_unusable_manifest_logged_once_per_chip_family(
@@ -161,7 +161,7 @@ async def test_failed_recheck_is_no_answer() -> None:
     with patch.object(update_manifest, "_download_manifest", download):
         await answer_update_check(_check())
         # Not the cached manifest: the device could not tell it from a real check
-        assert await answer_update_check(_check()) == (NO_ANSWER, "")
+        assert await answer_update_check(_check()) == NO_ANSWER
 
 
 async def test_checks_of_one_url_share_one_download() -> None:
@@ -227,7 +227,7 @@ async def test_answer_too_long_for_the_device() -> None:
     manifest = {**MANIFEST, "name": "x" * update_manifest.MAX_REPLY_BYTES}
     download = AsyncMock(return_value=(manifest, None, None))
     with patch.object(update_manifest, "_download_manifest", download):
-        assert await answer_update_check(_check()) == (NO_ANSWER, "")
+        assert await answer_update_check(_check()) == NO_ANSWER
 
 
 async def test_oldest_manifest_is_evicted() -> None:
