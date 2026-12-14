@@ -59,6 +59,7 @@ from .core import (
 from .model import APIVersion, message_types_to_names
 from .posix_tz import DSTRule as DSTRuleParsed, DSTRuleType, parse_posix_tz
 from .timezone import get_timezone
+from .update_manifest import aiohttp_available
 from .util import asyncio_timeout, create_eager_task
 
 if TYPE_CHECKING:
@@ -263,15 +264,12 @@ def _make_hello_request(
     client_info: str, outgoing_connection_target: bool
 ) -> HelloRequest:
     """Make a HelloRequest."""
-    from importlib.util import find_spec  # noqa: PLC0415
-
     # A False flag has implicit presence and does not serialize
     return HelloRequest(
         client_info=client_info,
         api_version_major=1,
-        # 1.21 tells the device the client reads release notes from the manifest, and 1.22 that it can
-        # check the manifest for the device; both need aiohttp
-        api_version_minor=22 if find_spec("aiohttp") else 20,
+        # 1.21 (release notes) and 1.22 (update checks) read the manifest, which needs aiohttp
+        api_version_minor=22 if aiohttp_available() else 20,
         outgoing_connection_target=outgoing_connection_target,
     )
 

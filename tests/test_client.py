@@ -695,20 +695,20 @@ UPDATE_CHECK_MANIFEST = {
 
 
 @pytest.mark.parametrize(
-    ("version", "aiohttp_spec", "subscribed"),
+    ("version", "has_aiohttp", "subscribed"),
     [
-        (APIVersion(1, 22), object(), True),
-        (APIVersion(1, 21), object(), False),
+        (APIVersion(1, 22), True, True),
+        (APIVersion(1, 21), True, False),
         # Without aiohttp every check would fail, and the device would never check itself
-        (APIVersion(1, 22), None, False),
+        (APIVersion(1, 22), False, False),
     ],
 )
 async def test_subscribe_update_checks_version(
-    auth_client: APIClient, version: APIVersion, aiohttp_spec: Any, subscribed: bool
+    auth_client: APIClient, version: APIVersion, has_aiohttp: bool, subscribed: bool
 ) -> None:
     patch_api_version(auth_client, version)
     send = patch_send(auth_client)
-    with patch("importlib.util.find_spec", return_value=aiohttp_spec):
+    with patch("aioesphomeapi.client.aiohttp_available", return_value=has_aiohttp):
         assert auth_client.subscribe_update_checks() is subscribed
     if subscribed:
         send.assert_called_once_with(SubscribeUpdateChecksRequest())
@@ -716,9 +716,17 @@ async def test_subscribe_update_checks_version(
         send.assert_not_called()
 
 
-@pytest.mark.parametrize("connected", [True, False])
+@pytest.mark.parametrize(
+    ("connected", "subscriptions"),
+    [
+        (True, 1),
+        (False, 1),
+        # Subscribing again on the same connection does not answer twice
+        (True, 2),
+    ],
+)
 async def test_update_check_request_answered(
-    auth_client: APIClient, connected: bool
+    auth_client: APIClient, connected: bool, subscriptions: int
 ) -> None:
     patch_api_version(auth_client, APIVersion(1, 22))
     connection = auth_client._connection
@@ -730,7 +738,8 @@ async def test_update_check_request_answered(
         return UPDATE_CHECK_MANIFEST, None, None
 
     with patch.object(update_manifest_module, "_download_manifest", download):
-        assert auth_client.subscribe_update_checks()
+        for _ in range(subscriptions):
+            assert auth_client.subscribe_update_checks()
         send.reset_mock()
         connection.process_packet(
             166,
@@ -756,6 +765,25 @@ async def test_update_check_request_answered(
         )
     else:
         send.assert_not_called()
+
+
+async def test_update_check_error_is_logged(
+    auth_client: APIClient, caplog: pytest.LogCaptureFixture
+) -> None:
+    patch_api_version(auth_client, APIVersion(1, 22))
+    send = patch_send(auth_client)
+    with patch(
+        "aioesphomeapi.client.answer_update_check", side_effect=RuntimeError("bug")
+    ):
+        auth_client.subscribe_update_checks()
+        send.reset_mock()
+        auth_client._connection.process_packet(
+            166,
+            UpdateCheckRequest(key=1, manifest_url=URL_MANIFEST).SerializeToString(),
+        )
+        await asyncio.gather(*auth_client._background_tasks)
+    send.assert_not_called()
+    assert "Failed to answer the update check" in caplog.text
 
 
 async def test_subscribe_states_camera(auth_client: APIClient) -> None:

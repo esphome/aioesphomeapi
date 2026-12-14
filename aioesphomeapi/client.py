@@ -226,7 +226,7 @@ from .model_conversions import (
     SUBSCRIBE_STATES_RESPONSE_TYPES,
 )
 from .object_id import fill_missing_object_ids
-from .update_manifest import answer_update_check
+from .update_manifest import aiohttp_available, answer_update_check
 from .util import create_eager_task
 
 if TYPE_CHECKING:
@@ -2324,36 +2324,42 @@ class APIClient(APIClientBase):
     def subscribe_update_checks(self) -> bool:
         """Check the update manifests for the device, which then skips downloading them.
 
-        Each check is answered in the background. Returns False, sending nothing, when the
-        device is older than API 1.22 or aiohttp is not installed.
+        Each check is answered in the background; calling again on the same connection
+        changes nothing. Returns False, sending nothing, when the device is older than
+        API 1.22 or aiohttp is not installed.
         """
-        from importlib.util import find_spec  # noqa: PLC0415
-
         connection = self._get_connection()
         api_version = connection.api_version
         if TYPE_CHECKING:
             assert api_version is not None
-        if api_version < MIN_VERSION_UPDATE_CHECKS or not find_spec("aiohttp"):
+        if api_version < MIN_VERSION_UPDATE_CHECKS or not aiohttp_available():
             return False
+        # A bound method is equal to itself, so a second call adds no second handler
         connection.add_message_callback(
-            partial(self._on_update_check_request, connection),
-            (UpdateCheckRequest,),
+            self._on_update_check_request, (UpdateCheckRequest,)
         )
         connection.send_message(SubscribeUpdateChecksRequest())
         return True
 
-    def _on_update_check_request(
-        self, connection: APIConnection, msg: UpdateCheckRequest
-    ) -> None:
-        self._create_background_task(self._answer_update_check(connection, msg))
+    def _on_update_check_request(self, msg: UpdateCheckRequest) -> None:
+        if TYPE_CHECKING:
+            assert self._connection is not None
+        self._create_background_task(self._answer_update_check(self._connection, msg))
 
     async def _answer_update_check(
         self, connection: APIConnection, msg: UpdateCheckRequest
     ) -> None:
-        reply = await answer_update_check(msg)
-        # The device asks again on the next connection
-        if connection.is_connected:
-            connection.send_message(reply)
+        try:
+            reply = await answer_update_check(msg)
+            # The device asks again on the next connection
+            if connection.is_connected:
+                connection.send_message(reply)
+        except Exception:
+            _LOGGER.exception(
+                "%s: Failed to answer the update check for %s",
+                self.log_name,
+                msg.manifest_url,
+            )
 
     async def execute_service(
         self,

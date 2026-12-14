@@ -294,7 +294,7 @@ def test_make_hello_request_flag() -> None:
 
 def test_make_hello_request_without_aiohttp() -> None:
     # Without aiohttp the client cannot read release notes from the manifest, so the device keeps them
-    with patch("importlib.util.find_spec", return_value=None):
+    with patch("aioesphomeapi.connection.aiohttp_available", return_value=False):
         assert _make_hello_request("client", False).api_version_minor == 20
 
 

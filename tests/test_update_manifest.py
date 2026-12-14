@@ -15,9 +15,8 @@ from aioesphomeapi import update_manifest
 from aioesphomeapi.api_pb2 import UpdateCheckRequest, UpdateCheckResultRequest  # type: ignore[attr-defined]
 from aioesphomeapi.model import UpdateState
 from aioesphomeapi.update_manifest import (
+    _builds_from_manifest,
     answer_update_check,
-    builds_from_manifest,
-    ota_field,
     resolve_release_notes,
 )
 
@@ -49,6 +48,22 @@ async def _settle() -> None:
     await asyncio.sleep(0)
 
 
+def _gated_download(manifest: Any = MANIFEST) -> tuple[asyncio.Event, AsyncMock]:
+    """Return a download of manifest that waits for the gate to be set."""
+    gate = asyncio.Event()
+
+    async def download(url: str, *_: str | None) -> Any:
+        await gate.wait()
+        return manifest, None, None
+
+    return gate, AsyncMock(side_effect=download)
+
+
+def _cached_summary(chip_family: str) -> str:
+    build = update_manifest._manifest_cache[URL].builds.get(chip_family)
+    return build.summary if build else ""
+
+
 @pytest.mark.parametrize(
     ("manifest", "summaries"),
     [
@@ -74,8 +89,8 @@ async def _settle() -> None:
 def test_summaries_of_the_builds(manifest: Any, summaries: dict[str, str]) -> None:
     assert {
         chip: summary
-        for chip, build in builds_from_manifest(manifest).items()
-        if (summary := ota_field(build, "summary"))
+        for chip, build in _builds_from_manifest(manifest).items()
+        if (summary := build.summary)
     } == summaries
 
 
@@ -123,12 +138,7 @@ async def test_fetch_sends_the_state_again_and_caches() -> None:
 async def test_state_newer_than_the_download_is_not_overwritten() -> None:
     on_state = MagicMock()
     update_states: dict[tuple[int, int], UpdateState] = {}
-    gate = asyncio.Event()
-
-    async def download(url: str, *_: str | None) -> Any:
-        await gate.wait()
-        return MANIFEST, None, None
-
+    gate, download = _gated_download()
     with patch.object(update_manifest, "_download_manifest", download):
         resolve_release_notes(on_state, update_states, _state())
         # The update was installed: no release is offered any more
@@ -256,15 +266,15 @@ async def test_download_manifest() -> None:
             [_state(release_summary="fixed")],
         ),
         # Notes removed without a version bump: the state is sent again without them
-        (({"version": "2.0.0", "builds": []}, None, None), None, [_state()]),
-        # The manifest moved on to another release: the cached notes stay
+        (({"version": "2.0.0", "builds": []}, None, None), "", [_state()]),
+        # The manifest moved on to another release: the notes sent are not taken back
         (({**MANIFEST, "version": "3.0.0"}, None, None), "for s3", []),
         # The recheck fails: the cached notes stay until the next one
         (OSError("offline"), "for s3", []),
     ],
 )
 async def test_cached_notes_are_rechecked_after_the_interval(
-    recheck: Any, notes: str | None, sent: list[UpdateState]
+    recheck: Any, notes: str, sent: list[UpdateState]
 ) -> None:
     on_state = MagicMock()
     update_states: dict[tuple[int, int], UpdateState] = {}
@@ -281,38 +291,34 @@ async def test_cached_notes_are_rechecked_after_the_interval(
         assert download.await_count == 1
 
         # After it, the cached notes are returned at once and checked with the ETag
-        entry = update_manifest._manifest_cache[(URL, "2.0.0")]
-        entry.checked -= update_manifest.REVALIDATE_INTERVAL
+        update_manifest._manifest_cache[
+            URL
+        ].checked -= update_manifest.REVALIDATE_INTERVAL
         assert resolve_release_notes(on_state, update_states, _state()) == _state(
             release_summary="for s3"
         )
         await _settle()
     download.assert_awaited_with(URL, '"v1"', None)
-    cached = update_manifest._manifest_cache[(URL, "2.0.0")]
-    assert (cached.summary("ESP32-S3") or None) == notes
+    assert _cached_summary("ESP32-S3") == notes
     assert [call.args[0] for call in on_state.call_args_list] == sent
 
 
-async def test_manifest_for_another_release_is_not_cached() -> None:
+async def test_manifest_for_another_release_gives_no_notes() -> None:
     on_state = MagicMock()
     download = AsyncMock(return_value=({**MANIFEST, "version": "3.0.0"}, None, None))
     with patch.object(update_manifest, "_download_manifest", download):
         resolve_release_notes(on_state, {}, _state())
         await _settle()
+        # Until the recheck, the device's next check reports the new release
+        assert resolve_release_notes(on_state, {}, _state()) == _state()
     on_state.assert_not_called()
-    # Kept only as the release the URL offers now
-    assert list(update_manifest._manifest_cache) == [(URL, "3.0.0")]
+    download.assert_awaited_once()
 
 
 async def test_one_delivery_per_entity_while_downloading() -> None:
     on_state = MagicMock()
     update_states: dict[tuple[int, int], UpdateState] = {}
-    gate = asyncio.Event()
-
-    async def download(url: str, *_: str | None) -> Any:
-        await gate.wait()
-        return MANIFEST, None, None
-
+    gate, download = _gated_download()
     with patch.object(update_manifest, "_download_manifest", download):
         for _ in range(3):
             resolve_release_notes(on_state, update_states, _state())
@@ -347,20 +353,15 @@ async def test_oldest_manifest_is_evicted() -> None:
         other = "https://example.invalid/other.json"
         resolve_release_notes(MagicMock(), {}, _state(manifest_url=other))
         await _settle()
-    assert list(update_manifest._manifest_cache) == [(other, "2.0.0")]
+    assert list(update_manifest._manifest_cache) == [other]
 
 
 async def test_cancelled_download_sends_nothing() -> None:
     on_state = MagicMock()
-    gate = asyncio.Event()
-
-    async def download(url: str, *_: str | None) -> Any:
-        await gate.wait()
-        return MANIFEST, None, None
-
+    _, download = _gated_download()
     with patch.object(update_manifest, "_download_manifest", download):
         resolve_release_notes(on_state, {}, _state())
-        task, _ = update_manifest._in_flight[(URL, "2.0.0")]
+        task, _ = update_manifest._in_flight[URL]
         task.cancel()
         await _settle()
     on_state.assert_not_called()
@@ -477,15 +478,7 @@ async def test_update_check_without_an_answer(
 
 
 async def test_update_checks_share_one_download() -> None:
-    gate = asyncio.Event()
-    calls = 0
-
-    async def download(url: str, *_: str | None) -> Any:
-        nonlocal calls
-        calls += 1
-        await gate.wait()
-        return CHECK_MANIFEST, None, None
-
+    gate, download = _gated_download(CHECK_MANIFEST)
     with patch.object(update_manifest, "_download_manifest", download):
         tasks = [
             asyncio.create_task(answer_update_check(_check(key=key, chip_family=chip)))
@@ -497,7 +490,7 @@ async def test_update_checks_share_one_download() -> None:
         # Later checks of the URL come from the cache, as do the release notes
         third = await answer_update_check(_check(key=3))
         state = resolve_release_notes(MagicMock(), {}, _state())
-    assert calls == 1
+    download.assert_awaited_once()
     assert (first.firmware_url, second.firmware_url) == (
         "b.bin",
         "https://example.invalid/a.bin",
@@ -514,19 +507,14 @@ async def test_update_check_rechecks_after_the_interval() -> None:
     with patch.object(update_manifest, "_download_manifest", download):
         assert (await answer_update_check(_check())).latest_version == "2.0.0"
         update_manifest._manifest_cache[
-            (URL, "2.0.0")
+            URL
         ].checked -= update_manifest.REVALIDATE_INTERVAL
         assert (await answer_update_check(_check())).latest_version == "3.0.0"
     download.assert_awaited_with(URL, '"v1"', None)
 
 
 async def test_cancelled_update_check_keeps_the_shared_download() -> None:
-    gate = asyncio.Event()
-
-    async def download(url: str, *_: str | None) -> Any:
-        await gate.wait()
-        return CHECK_MANIFEST, None, None
-
+    gate, download = _gated_download(CHECK_MANIFEST)
     with patch.object(update_manifest, "_download_manifest", download):
         cancelled = asyncio.create_task(answer_update_check(_check(key=1)))
         waiting = asyncio.create_task(answer_update_check(_check(key=2)))
@@ -535,3 +523,18 @@ async def test_cancelled_update_check_keeps_the_shared_download() -> None:
         gate.set()
         reply = await waiting
     assert reply.latest_version == "2.0.0"
+
+
+async def test_release_notes_and_update_check_share_one_download() -> None:
+    on_state = MagicMock()
+    gate, download = _gated_download(CHECK_MANIFEST)
+    with patch.object(update_manifest, "_download_manifest", download):
+        resolve_release_notes(on_state, {}, _state())
+        check = asyncio.create_task(answer_update_check(_check()))
+        await asyncio.sleep(0)
+        gate.set()
+        reply = await check
+        await _settle()
+    download.assert_awaited_once()
+    assert reply.latest_version == "2.0.0"
+    on_state.assert_called_once_with(_state(release_summary="for s3"))
