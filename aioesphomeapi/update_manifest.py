@@ -70,6 +70,7 @@ class _CachedManifest:
 # The last download of each manifest URL, revalidated with a conditional GET on every check
 _manifest_cache: OrderedDict[str, _CachedManifest] = OrderedDict()
 _cache_lock = threading.Lock()
+_in_flight_lock = threading.Lock()
 # URLs whose last check failed, oldest first: a lasting failure is a warning once, then debug
 _failing: OrderedDict[str, None] = OrderedDict()
 # URLs whose manifest has an ota field that is not text, logged as _failing is
@@ -422,9 +423,17 @@ async def _fetch(url: str) -> _CachedManifest | None:
         return None
     # Before ValueError: aiohttp.InvalidURL is both, and its message holds the full URL
     except (aiohttp.ClientError, TimeoutError, OSError) as err:
-        # The cause (DNS, refused, TLS) is in the message; only InvalidURL holds the full URL
+        # The cause (DNS, refused, TLS) is in the message, except for the errors that hold
+        # a URL, maybe with credentials: a bad or non-http one, or where a redirect led
         reason = type(err).__name__
-        if not isinstance(err, aiohttp.InvalidURL) and (text := str(err)):
+        if not isinstance(
+            err,
+            (
+                aiohttp.InvalidURL,
+                aiohttp.NonHttpUrlClientError,
+                aiohttp.RedirectClientError,
+            ),
+        ) and (text := str(err)):
             reason = f"{reason}: {safe_label_str(text, _MAX_LOG_LEN)}"
         _log_failure(
             url, "Failed to download update manifest %s: %s", url_for_log(url), reason
@@ -497,18 +506,22 @@ def _drop_in_flight(
     key: tuple[asyncio.AbstractEventLoop, str],
     _task: asyncio.Task[_CachedManifest | None],
 ) -> None:
-    _in_flight.pop(key, None)
+    with _in_flight_lock:
+        _in_flight.pop(key, None)
 
 
 def _start_fetch(url: str) -> asyncio.Task[_CachedManifest | None] | None:
     """Return the download of url in flight on this loop, or start one; None over the cap."""
     key = (asyncio.get_running_loop(), url)
-    if (task := _in_flight.get(key)) is not None:
+    # Admission and registration at once, as the event loops of other threads share the cap;
+    # _fetch takes only _cache_lock, so its eager start cannot wait on this lock
+    with _in_flight_lock:
+        if (task := _in_flight.get(key)) is not None:
+            return task
+        if len(_in_flight) >= MAX_DOWNLOADS:
+            return None
+        task = create_eager_task(_fetch(url))
+        if not task.done():
+            _in_flight[key] = task
+            task.add_done_callback(partial(_drop_in_flight, key))
         return task
-    if len(_in_flight) >= MAX_DOWNLOADS:
-        return None
-    task = create_eager_task(_fetch(url))
-    if not task.done():
-        _in_flight[key] = task
-        task.add_done_callback(partial(_drop_in_flight, key))
-    return task

@@ -445,6 +445,13 @@ async def test_unexpected_error_is_logged(caplog: pytest.LogCaptureFixture) -> N
             aiohttp.InvalidURL("https://user:secret@example.invalid/x?token=abc"),
             "InvalidURL",
         ),
+        # A redirect to a URL that is not http, which its message holds in full
+        (
+            aiohttp.NonHttpUrlRedirectClientError(
+                "ftp://user:secret@example.invalid/x?token=abc"
+            ),
+            "NonHttpUrlRedirectClientError",
+        ),
     ],
 )
 async def test_download_errors_logged(
