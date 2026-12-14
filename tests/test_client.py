@@ -661,6 +661,7 @@ def _update_check_request(**kwargs: Any) -> UpdateCheckRequest:
         "manifest_url": URL_MANIFEST,
         "chip_family": "ESP32",
         "device_id": 2,
+        "request_id": 3,
     }
     values.update(kwargs)
     return UpdateCheckRequest(**values)
@@ -764,6 +765,7 @@ async def test_update_check_request_answered(
         UpdateCheckResultRequest(
             key=1,
             device_id=2,
+            request_id=3,
             latest_version="2.0.0",
             title="Device",
             firmware_url="fw.bin",
@@ -803,7 +805,7 @@ async def test_update_checks_at_once_are_capped(
             )
         # The one beyond the cap is answered empty at once
         send.assert_called_once_with(
-            UpdateCheckResultRequest(key=count - 1, device_id=2)
+            UpdateCheckResultRequest(key=count - 1, device_id=2, request_id=3)
         )
         gate.set()
         await asyncio.gather(*auth_client._background_tasks)
@@ -856,7 +858,10 @@ async def test_update_check_reply_sent_before_cleanup(auth_client: APIClient) ->
             165, _update_check_request().SerializeToString()
         )
         await asyncio.gather(*auth_client._background_tasks, return_exceptions=True)
-    send.assert_called_once_with(UpdateCheckResultRequest(key=1, device_id=2))
+    # Empty answers echo the request id too
+    send.assert_called_once_with(
+        UpdateCheckResultRequest(key=1, device_id=2, request_id=3)
+    )
 
 
 async def test_update_check_reply_send_error_is_logged(
@@ -879,7 +884,10 @@ async def test_update_check_error_still_answered(
         "aioesphomeapi.client.answer_update_check", side_effect=RuntimeError("bug")
     ):
         await _answer_check(auth_client, _update_check_request())
-    send.assert_called_once_with(UpdateCheckResultRequest(key=1, device_id=2))
+    # Empty answers echo the request id too
+    send.assert_called_once_with(
+        UpdateCheckResultRequest(key=1, device_id=2, request_id=3)
+    )
     assert "Failed to check update manifest" in caplog.text
 
 

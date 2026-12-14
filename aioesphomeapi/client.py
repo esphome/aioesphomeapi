@@ -2405,7 +2405,9 @@ class APIClient(APIClientBase):
         if reply is None:
             # The device may now download the manifest itself; notes come from that
             checks.forget(msg.key, msg.device_id)
-            reply = UpdateCheckResultRequest(key=msg.key, device_id=msg.device_id)
+            reply = UpdateCheckResultRequest(
+                key=msg.key, device_id=msg.device_id, request_id=msg.request_id
+            )
         try:
             connection.send_message(reply)
         except APIConnectionError as err:

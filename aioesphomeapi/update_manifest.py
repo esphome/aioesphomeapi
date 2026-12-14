@@ -185,6 +185,7 @@ async def answer_update_check(
     reply = UpdateCheckResultRequest(
         key=request.key,
         device_id=request.device_id,
+        request_id=request.request_id,
         latest_version=manifest.version,
         title=manifest.name,
         firmware_url=build.path,  # the device resolves a relative path

@@ -52,6 +52,7 @@ def _check(**kwargs: Any) -> UpdateCheckRequest:
         "chip_family": "ESP32-S3",
         "want_summary": True,
         "device_id": 7,
+        "request_id": 9,
     }
     values.update(kwargs)
     return UpdateCheckRequest(**values)
@@ -61,6 +62,7 @@ def _answer(**kwargs: Any) -> UpdateCheckResultRequest:
     values: dict[str, Any] = {
         "key": 5,
         "device_id": 7,
+        "request_id": 9,  # echoed: the device takes only the answer to its latest request
         "latest_version": "2.0.0",
         "title": "Device",
         "firmware_url": "b.bin",  # relative, as written; the device resolves it
