@@ -201,7 +201,7 @@ async def answer_update_check(
         return None, ""
     chip_family = request.chip_family
     build = manifest.builds.get(chip_family)
-    # The device needs these, as from its own download
+    # Not sent, but the device offers only such a build, which an install fetches again
     if manifest.name is None or build is None or not build.path or not build.md5:
         # A warning once per chip family of this download, bounded as they come from devices
         first = (
@@ -224,8 +224,6 @@ async def answer_update_check(
         request_id=request.request_id,
         latest_version=manifest.version,
         title=manifest.name,
-        firmware_url=build.path,  # the device resolves a relative path
-        md5=build.md5,
         release_url=build.release_url,
     )
     # The fields first, so a reply too large without the notes is not blamed on them

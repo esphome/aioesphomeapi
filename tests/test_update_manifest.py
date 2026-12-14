@@ -65,8 +65,6 @@ def _answer(**kwargs: Any) -> UpdateCheckResultRequest:
         "request_id": 9,  # echoed: the device takes only the answer to its latest request
         "latest_version": "2.0.0",
         "title": "Device",
-        "firmware_url": "b.bin",  # relative, as written; the device resolves it
-        "md5": "bb",
         "release_url": "https://example.invalid/notes",
         "release_summary": "for s3",
     }
@@ -231,9 +229,10 @@ async def test_checks_of_one_url_share_one_download() -> None:
         gate.set()
         (first, _), (second, _) = await asyncio.gather(*tasks)
     download.assert_awaited_once()
-    assert (first.firmware_url, second.firmware_url) == (
-        "b.bin",
-        "https://example.invalid/a.bin",
+    # Each from its own chip family's build
+    assert (first.release_url, second.release_url) == (
+        "https://example.invalid/notes",
+        "",
     )
 
 
