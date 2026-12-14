@@ -279,7 +279,7 @@ async def test_adopt_connection_failure_schedules_retry() -> None:
 def test_make_hello_request_flag() -> None:
     # The uncached inner function: the cached wrapper is a C-level name in
     # Cython builds and cannot be imported
-    flagged = _make_hello_request("client", True)
+    flagged = _make_hello_request("client", True, ClientFeature.UPDATE_CHECKS)
     assert flagged.api_version_major == 1
     assert flagged.api_version_minor == 21
     assert flagged.client_features == ClientFeature.UPDATE_CHECKS
@@ -287,16 +287,21 @@ def test_make_hello_request_flag() -> None:
     round_trip = HelloRequest.FromString(flagged.SerializeToString())
     assert round_trip.outgoing_connection_target is True
 
-    plain = _make_hello_request("client", False)
+    plain = _make_hello_request("client", False, 0)
     assert plain.outgoing_connection_target is False
     round_trip = HelloRequest.FromString(plain.SerializeToString())
     assert round_trip.outgoing_connection_target is False
 
 
-def test_make_hello_request_without_aiohttp() -> None:
+@pytest.mark.parametrize(
+    ("has_aiohttp", "features"), [(True, ClientFeature.UPDATE_CHECKS), (False, 0)]
+)
+async def test_client_features(has_aiohttp: bool, features: int) -> None:
     # Without aiohttp the client cannot check manifests for the device
-    with patch("aioesphomeapi.connection.aiohttp_available", return_value=False):
-        assert _make_hello_request("client", False).client_features == 0
+    with patch("aioesphomeapi.client_base.aiohttp_available", return_value=has_aiohttp):
+        client = APIClient("host", 6052, None)
+    assert client._params.client_features == features
+    assert _make_hello_request("client", False, features).client_features == features
 
 
 async def test_api_client_outgoing_connection_target_param() -> None:

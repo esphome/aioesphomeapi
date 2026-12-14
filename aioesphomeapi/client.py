@@ -169,6 +169,7 @@ from .model import (
     BluetoothProxySubscriptionFlag,
     BluetoothScannerMode,
     BluetoothScannerStateResponse as BluetoothScannerStateResponseModel,
+    ClientFeature,
     ClimateFanMode,
     ClimateMode,
     ClimatePreset,
@@ -229,7 +230,7 @@ from .model_conversions import (
     SUBSCRIBE_STATES_RESPONSE_TYPES,
 )
 from .object_id import fill_missing_object_ids
-from .update_manifest import aiohttp_available, answer_update_check
+from .update_manifest import answer_update_check
 from .util import create_eager_task
 
 if TYPE_CHECKING:
@@ -2358,8 +2359,8 @@ class APIClient(APIClientBase):
         )
 
     def _answer_update_checks_on(self, connection: APIConnection) -> None:
-        """Answer the update checks the device sends, as the hello offers with aiohttp."""
-        if aiohttp_available():
+        """Answer the update checks the device sends, as the hello offers."""
+        if self._params.client_features & ClientFeature.UPDATE_CHECKS:
             connection.add_message_callback(
                 partial(
                     self._on_update_check_request,

@@ -56,10 +56,9 @@ from .core import (
     TimeoutAPIError,
     UnhandledAPIConnectionError,
 )
-from .model import APIVersion, ClientFeature, message_types_to_names
+from .model import APIVersion, message_types_to_names
 from .posix_tz import DSTRule as DSTRuleParsed, DSTRuleType, parse_posix_tz
 from .timezone import get_timezone
-from .update_manifest import aiohttp_available
 from .util import asyncio_timeout, create_eager_task
 
 if TYPE_CHECKING:
@@ -208,6 +207,7 @@ class ConnectionParams:
     timezone: str | None
     provide_time: bool
     outgoing_connection_target: bool
+    client_features: int
 
     def __init__(
         self,
@@ -223,6 +223,7 @@ class ConnectionParams:
         timezone: str | None = None,
         provide_time: bool = True,
         outgoing_connection_target: bool = False,
+        client_features: int = 0,
     ) -> None:
         self.addresses = addresses
         self.port = port
@@ -236,6 +237,8 @@ class ConnectionParams:
         self.timezone = timezone
         self.provide_time = provide_time
         self.outgoing_connection_target = outgoing_connection_target
+        # ClientFeature bits sent in the hello, decided once for the client
+        self.client_features = client_features
 
 
 class ConnectionState(enum.Enum):
@@ -261,7 +264,7 @@ CONNECTION_STATE_CLOSED = ConnectionState.CLOSED
 
 
 def _make_hello_request(
-    client_info: str, outgoing_connection_target: bool
+    client_info: str, outgoing_connection_target: bool, client_features: int
 ) -> HelloRequest:
     """Make a HelloRequest."""
     # A False flag has implicit presence and does not serialize
@@ -270,7 +273,7 @@ def _make_hello_request(
         api_version_major=1,
         api_version_minor=21,
         outgoing_connection_target=outgoing_connection_target,
-        client_features=ClientFeature.UPDATE_CHECKS if aiohttp_available() else 0,
+        client_features=client_features,
     )
 
 
@@ -668,7 +671,9 @@ class APIConnection:
         """Step 4 in connect process: send hello and login and get api version."""
         messages = [
             make_hello_request(
-                self._params.client_info, declares_outgoing_target(self._params)
+                self._params.client_info,
+                declares_outgoing_target(self._params),
+                self._params.client_features,
             )
         ]
         msg_types = [HelloResponse]

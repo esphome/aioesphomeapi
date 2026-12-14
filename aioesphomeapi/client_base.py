@@ -36,6 +36,7 @@ from .model import (
     BluetoothLEAdvertisement,
     BluetoothScannerStateResponse as BluetoothScannerStateResponseModel,
     CameraState,
+    ClientFeature,
     ConnectionClosedEvent,
     DeviceInfo,
     EntityState,
@@ -46,6 +47,7 @@ from .model import (
     ZWaveProxyRequest as ZWaveProxyRequestModel,
 )
 from .model_conversions import SUBSCRIBE_STATES_RESPONSE_TYPES
+from .update_manifest import aiohttp_available
 from .util import build_log_name, create_eager_task
 from .zeroconf import ZeroconfManager
 
@@ -369,6 +371,7 @@ class APIClientBase:
             timezone=_stringify_or_none(timezone) or None,
             provide_time=provide_time,
             outgoing_connection_target=outgoing_connection_target,
+            client_features=ClientFeature.UPDATE_CHECKS if aiohttp_available() else 0,
         )
         self._connection: APIConnection | None = None
         self._connection_closed_callbacks: list[

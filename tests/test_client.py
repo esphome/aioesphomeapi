@@ -166,6 +166,7 @@ from aioesphomeapi.model import (
     BluetoothScannerMode as BluetoothScannerModeModel,
     BluetoothScannerStateResponse as BluetoothScannerStateResponseModel,
     CameraState,
+    ClientFeature,
     ClimateFanMode,
     ClimateMode,
     ClimatePreset,
@@ -694,6 +695,7 @@ async def test_update_checks_answered_before_the_hello(
     transport = MagicMock()
     connected = asyncio.Event()
     client = APIClient(address="mydevice.local", port=6052, password=None)
+    client._params.client_features = ClientFeature.UPDATE_CHECKS if has_aiohttp else 0
     reply = UpdateCheckResultRequest(key=1, device_id=2, latest_version="2.0.0")
     answer = AsyncMock(return_value=(reply, ""))
     with (
@@ -703,7 +705,6 @@ async def test_update_checks_answered_before_the_hello(
             side_effect=partial(_create_mock_transport_protocol, transport, connected),
         ),
         patch("aioesphomeapi.client.APIConnection", PatchableAPIConnection),
-        patch("aioesphomeapi.client.aiohttp_available", return_value=has_aiohttp),
         patch("aioesphomeapi.client.answer_update_check", answer),
     ):
         connect_task = asyncio.create_task(connect_client(client, login=False))
