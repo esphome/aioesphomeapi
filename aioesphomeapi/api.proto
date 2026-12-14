@@ -122,9 +122,8 @@ message HelloRequest {
   // address as the target to dial when no such client is connected.
   bool outgoing_connection_target = 4 [(field_ifdef) = "USE_API_OUTGOING_CONNECTION"];
 
-  // What the client can do, as bits:
-  // CLIENT_FEATURE_UPDATE_CHECKS = 1 << 0: answers UpdateCheckRequest
-  uint32 client_features = 5;
+  // Bit 0, CLIENT_FEATURE_UPDATE_CHECKS: the client answers UpdateCheckRequest
+  uint32 client_features = 5 [(field_ifdef) = "USE_UPDATE_CLIENT_CHECK"];
 }
 
 // Confirmation of successful connection request.
@@ -2815,10 +2814,8 @@ message UpdateCommandRequest {
   uint32 device_id = 3 [(field_ifdef) = "USE_DEVICES"];
 }
 
-// Sent to a client whose hello set CLIENT_FEATURE_UPDATE_CHECKS, instead of the device downloading the manifest
-// itself.
-// Asks the client to download manifest_url and answer with an UpdateCheckResultRequest for the build whose
-// chipFamily equals chip_family. want_summary asks for the build's release notes too.
+// Sent instead of downloading manifest_url to a client whose hello set CLIENT_FEATURE_UPDATE_CHECKS; it answers
+// with UpdateCheckResultRequest, with release_summary only when want_summary is set.
 message UpdateCheckRequest {
   option (id) = 165;
   option (source) = SOURCE_SERVER;
@@ -2831,7 +2828,6 @@ message UpdateCheckRequest {
   bool want_summary = 4;
   uint32 device_id = 5 [(field_ifdef) = "USE_DEVICES"];
 }
-
 // The manifest fields of the build for chip_family; firmware_url may be relative. An empty latest_version means
 // the client could not check.
 message UpdateCheckResultRequest {
@@ -2846,7 +2842,7 @@ message UpdateCheckResultRequest {
   string firmware_url = 4;
   string md5 = 5;
   string release_url = 6;
-  // ota.summary, only when the request set want_summary
+  // ota.summary, only when want_summary was set
   string release_summary = 7;
   uint32 device_id = 8 [(field_ifdef) = "USE_DEVICES"];
 }
