@@ -6,7 +6,7 @@ import asyncio
 import gzip
 import json
 import sys
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import aiohttp
@@ -17,6 +17,9 @@ import pytest
 from aioesphomeapi import update_manifest
 from aioesphomeapi.api_pb2 import UpdateCheckRequest, UpdateCheckResultRequest  # type: ignore[attr-defined]
 from aioesphomeapi.update_manifest import answer_update_check
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 URL = "https://example.invalid/manifest.json"
 MANIFEST = {
@@ -293,7 +296,7 @@ async def test_answer_too_long_for_the_device() -> None:
 
 
 async def test_oldest_manifest_is_evicted() -> None:
-    download = AsyncMock(return_value=(MANIFEST, None, None))
+    download = AsyncMock(return_value=(MANIFEST, '"v1"', None))
     other = "https://example.invalid/other.json"
     with (
         patch.object(update_manifest, "_download_manifest", download),
@@ -309,25 +312,34 @@ async def test_download_manifest() -> None:
 
     encodings: list[str | None] = []
 
+    # Fixed answers by path; /manifest.json is the manifest, or a 304 for its ETag
+    fixed: dict[str, Callable[[], web.Response]] = {
+        "/redirect.json": lambda: web.Response(
+            status=302, headers={"Location": "/manifest.json"}
+        ),
+        "/redirect-unchanged.json": lambda: web.Response(
+            status=302, headers={"Location": "/unchanged.json"}
+        ),
+        "/unchanged.json": lambda: web.Response(status=304),
+        "/no-store.json": lambda: web.Response(
+            body=body,
+            headers={"ETag": '"v1"', "Cache-Control": "private, no-store"},
+        ),
+        "/accepted.json": lambda: web.Response(status=202, body=body),
+        # Sent compressed even though identity was asked for
+        "/gzip.json": lambda: web.Response(
+            body=gzip.compress(body), headers={"Content-Encoding": "gzip"}
+        ),
+        "/big.json": lambda: web.Response(
+            body=b" " * (update_manifest.MAX_MANIFEST_BYTES + 1)
+        ),
+        "/missing.json": lambda: web.Response(status=404),
+    }
+
     async def handler(request: web.Request) -> web.Response:
         encodings.append(request.headers.get("Accept-Encoding"))
-        if request.path == "/redirect.json":
-            return web.Response(status=302, headers={"Location": "/manifest.json"})
-        if request.path == "/redirect-unchanged.json":
-            return web.Response(status=302, headers={"Location": "/unchanged.json"})
-        if request.path == "/unchanged.json":
-            return web.Response(status=304)
-        if request.path == "/accepted.json":
-            return web.Response(status=202, body=body)
-        if request.path == "/gzip.json":
-            # Sent compressed even though identity was asked for
-            return web.Response(
-                body=gzip.compress(body), headers={"Content-Encoding": "gzip"}
-            )
-        if request.path == "/big.json":
-            return web.Response(body=b" " * (update_manifest.MAX_MANIFEST_BYTES + 1))
-        if request.path == "/missing.json":
-            return web.Response(status=404)
+        if (answer := fixed.get(request.path)) is not None:
+            return answer()
         if request.headers.get("If-None-Match") == '"v1"':
             return web.Response(status=304)
         return web.Response(
@@ -372,6 +384,10 @@ async def test_download_manifest() -> None:
             await update_manifest._download_manifest(
                 str(server.make_url("/redirect-unchanged.json")), None, None
             )
+        # The server says not to store it: no validators to keep
+        assert await update_manifest._download_manifest(
+            str(server.make_url("/no-store.json")), None, None
+        ) == (MANIFEST, None, None)
         # A 304 to a request that asked nothing cannot validate a cached copy
         with pytest.raises(ValueError, match="not modified"):
             await update_manifest._download_manifest(
@@ -471,7 +487,8 @@ async def test_unchanged_after_eviction_keeps_the_answer() -> None:
     assert reply.latest_version == "2.0.0"
 
 
-def test_aiohttp_available_needs_an_import() -> None:
+def test_aiohttp_available_needs_an_import(caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level("DEBUG", logger=update_manifest.__name__)
     update_manifest.aiohttp_available.cache_clear()
     try:
         with patch.dict(sys.modules, {"aiohttp": None}):
@@ -479,6 +496,38 @@ def test_aiohttp_available_needs_an_import() -> None:
     finally:
         update_manifest.aiohttp_available.cache_clear()
     assert update_manifest.aiohttp_available()
+    update_manifest.aiohttp_available.cache_clear()
+    # Not installed is normal: debug only
+    assert _levels(caplog) == ["DEBUG"]
+
+
+def test_broken_aiohttp_install_is_a_warning(caplog: pytest.LogCaptureFixture) -> None:
+    real_import = __import__
+
+    def broken_import(name: str, *args: Any, **kwargs: Any) -> Any:
+        if name == "aiohttp":
+            msg = "cannot import name 'x' from partially initialized module"
+            raise ImportError(msg)
+        return real_import(name, *args, **kwargs)
+
+    update_manifest.aiohttp_available.cache_clear()
+    try:
+        with patch("builtins.__import__", broken_import):
+            assert not update_manifest.aiohttp_available()
+    finally:
+        update_manifest.aiohttp_available.cache_clear()
+    assert _levels(caplog) == ["WARNING"]
+
+
+async def test_manifest_without_validators_is_not_kept() -> None:
+    download = AsyncMock(side_effect=[(MANIFEST, '"v1"', None), (MANIFEST, None, None)])
+    with patch.object(update_manifest, "_download_manifest", download):
+        await answer_update_check(_check())
+        assert URL in update_manifest._manifest_cache
+        # Nothing to revalidate it with: not kept, and the older copy goes too
+        reply, _ = await answer_update_check(_check())
+    assert reply == _answer()
+    assert URL not in update_manifest._manifest_cache
 
 
 async def test_checks_on_two_event_loops_do_not_share_a_download() -> None:

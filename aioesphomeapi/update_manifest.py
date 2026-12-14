@@ -158,7 +158,13 @@ def aiohttp_available() -> bool:
     try:
         import aiohttp  # noqa: F401, PLC0415
     except ImportError as err:
-        _LOGGER.debug("Update checks are off, aiohttp cannot be imported: %s", err)
+        # Not installed is normal; installed but broken is worth seeing
+        missing = isinstance(err, ModuleNotFoundError) and err.name == "aiohttp"
+        _LOGGER.log(
+            logging.DEBUG if missing else logging.WARNING,
+            "Update checks are off, aiohttp cannot be imported: %s",
+            err,
+        )
         return False
     return True
 
@@ -263,8 +269,12 @@ async def _download_manifest(
         if resp.status != 304:
             body = await _read_body(resp)
             # A redirect may lead elsewhere next time, where the same validators could
-            # match another resource, so a redirected manifest is downloaded in full
-            if resp.history:
+            # match another resource, so a redirected manifest is downloaded in full, as
+            # is one the server says not to store
+            if (
+                resp.history
+                or "no-store" in resp.headers.get("Cache-Control", "").lower()
+            ):
                 return json.loads(body), None, None
             return (
                 json.loads(body),
@@ -316,7 +326,8 @@ def _ota_field(ota: Any, name: str, url: str) -> str:
         return ""
     if _is_text(value):
         return value
-    _LOGGER.debug(
+    # Parsed once per download of the manifest, so a warning once per download
+    _LOGGER.warning(
         "Update manifest %s has an ota %s that is not text", url_for_log(url), name
     )
     return ""
@@ -417,7 +428,12 @@ async def _fetch(url: str) -> _CachedManifest | None:
             if url in _manifest_cache:
                 _manifest_cache.move_to_end(url)
             return cached
-        entry = _manifest_cache[url] = _parse_manifest(url, *result)
+        entry = _parse_manifest(url, *result)
+        if entry.etag is None and entry.last_modified is None:
+            # Nothing to revalidate it with, so not kept, and an older copy goes too
+            _manifest_cache.pop(url, None)
+            return entry
+        _manifest_cache[url] = entry
         _manifest_cache.move_to_end(url)
         if len(_manifest_cache) > _CACHE_SIZE:
             _manifest_cache.popitem(last=False)
