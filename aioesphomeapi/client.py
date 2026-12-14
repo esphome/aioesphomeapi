@@ -148,7 +148,6 @@ from .core import (
     BluetoothConnectionDroppedError,
     BluetoothConnectionParamsAPIError,
     BluetoothGATTAPIError,
-    ConnectionNotEstablishedAPIError,
     TimeoutAPIError,
     to_human_readable_address,
     to_human_readable_gatt_error,
@@ -230,7 +229,7 @@ from .model_conversions import (
     SUBSCRIBE_STATES_RESPONSE_TYPES,
 )
 from .object_id import fill_missing_object_ids
-from .update_manifest import answer_update_check
+from .update_manifest import answer_update_check, url_for_log
 from .util import create_eager_task
 
 if TYPE_CHECKING:
@@ -2395,7 +2394,7 @@ class APIClient(APIClientBase):
             _LOGGER.exception(
                 "%s: Failed to check update manifest %s",
                 self.log_name,
-                msg.manifest_url,
+                url_for_log(msg.manifest_url),
             )
         finally:
             # The device waits for an answer, so every path sends one; an empty one says
@@ -2404,11 +2403,12 @@ class APIClient(APIClientBase):
                 reply = UpdateCheckResultRequest(key=msg.key, device_id=msg.device_id)
             try:
                 connection.send_message(reply)
-            except ConnectionNotEstablishedAPIError:
+            except APIConnectionError as err:
                 _LOGGER.debug(
-                    "%s: Disconnected before answering the update check of %s",
+                    "%s: Disconnected before answering the update check of %s: %s",
                     self.log_name,
-                    msg.manifest_url,
+                    url_for_log(msg.manifest_url),
+                    err,
                 )
 
     async def execute_service(

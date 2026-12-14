@@ -6,11 +6,12 @@ import asyncio
 from collections import OrderedDict
 from dataclasses import dataclass, field
 from functools import cache, partial
-from importlib.util import find_spec
 import json
 import logging
 from typing import TYPE_CHECKING, Any, NamedTuple
+from urllib.parse import urlsplit, urlunsplit
 
+from ._sanitize import safe_label_str
 from .api_pb2 import UpdateCheckResultRequest  # type: ignore[attr-defined]
 from .util import create_eager_task
 
@@ -24,6 +25,8 @@ MAX_MANIFEST_BYTES = 256 * 1024
 # The device closes the connection on a larger message (8 KiB on an ESP8266)
 MAX_REPLY_BYTES = 8000
 _CACHE_SIZE = 32
+_MAX_LOG_LEN = 200
+_MAX_WARNED = 16
 
 
 class _Build(NamedTuple):
@@ -45,13 +48,34 @@ class _CachedManifest:
 
 # The last download of each manifest URL, revalidated with a conditional GET on every check
 _manifest_cache: OrderedDict[str, _CachedManifest] = OrderedDict()
-_in_flight: dict[str, asyncio.Task[_CachedManifest | None]] = {}
+# Keyed by event loop too: a task can only be awaited on its own loop
+_in_flight: dict[
+    tuple[asyncio.AbstractEventLoop, str], asyncio.Task[_CachedManifest | None]
+] = {}
 
 
 @cache
 def aiohttp_available() -> bool:
-    """Return whether aiohttp, which downloads the manifests, is installed."""
-    return find_spec("aiohttp") is not None
+    """Return whether aiohttp, which downloads the manifests, can be imported."""
+    try:
+        import aiohttp  # noqa: F401, PLC0415
+    except ImportError:
+        return False
+    return True
+
+
+def url_for_log(url: str) -> str:
+    """Return a device-supplied URL fit for a log line, without credentials or query."""
+    try:
+        parts = urlsplit(url)
+        host = parts.hostname or ""
+        if parts.port is not None:
+            host = f"{host}:{parts.port}"
+    except ValueError:
+        return "<invalid URL>"
+    return safe_label_str(
+        urlunsplit((parts.scheme, host, parts.path, "", "")), _MAX_LOG_LEN
+    )
 
 
 async def answer_update_check(
@@ -64,7 +88,7 @@ async def answer_update_check(
     """
     url = request.manifest_url
     if not url.startswith(("https://", "http://")):
-        _LOGGER.debug("Update manifest URL %s is not http or https", url)
+        _LOGGER.debug("Update manifest URL %s is not http or https", url_for_log(url))
         return None, ""
     # Shielded: the download is shared with other checks of the same URL
     if (manifest := await asyncio.shield(_start_fetch(url))) is None:
@@ -79,12 +103,13 @@ async def answer_update_check(
         or not build.path
         or not build.md5
     ):
-        if chip_family not in manifest.warned:
+        # Bounded, as the chip families come from the devices
+        if chip_family not in manifest.warned and len(manifest.warned) < _MAX_WARNED:
             manifest.warned.add(chip_family)
             _LOGGER.warning(
                 "Update manifest %s has no name, version, or build for %s with an ota path and md5",
-                url,
-                chip_family,
+                url_for_log(url),
+                safe_label_str(chip_family, _MAX_LOG_LEN),
             )
         return None, ""
     reply = UpdateCheckResultRequest(
@@ -99,9 +124,14 @@ async def answer_update_check(
     if request.want_summary:
         reply.release_summary = build.summary
         if reply.ByteSize() > MAX_REPLY_BYTES:
+            _LOGGER.debug(
+                "Release notes in %s are too long for the device", url_for_log(url)
+            )
             reply.release_summary = ""  # the device does without the notes
     if reply.ByteSize() > MAX_REPLY_BYTES:
-        _LOGGER.warning("Update manifest %s has fields too long for the device", url)
+        _LOGGER.warning(
+            "Update manifest %s has fields too long for the device", url_for_log(url)
+        )
         return None, ""
     return reply, build.summary
 
@@ -184,7 +214,10 @@ def _parse_manifest(
 
 
 async def _fetch(url: str) -> _CachedManifest | None:
-    """Download the manifest, or None when that fails."""
+    """Download the manifest, or None when that fails; an unexpected error is raised."""
+    # Only reached when the hello offered checks, which needs aiohttp
+    import aiohttp  # noqa: PLC0415
+
     cached = _manifest_cache.get(url)
     try:
         result = await _download_manifest(
@@ -192,12 +225,31 @@ async def _fetch(url: str) -> _CachedManifest | None:
             cached.etag if cached else None,
             cached.last_modified if cached else None,
         )
-    except Exception as err:  # noqa: BLE001
+    except aiohttp.ClientResponseError as err:
         # The device downloads the manifest itself after an empty answer
-        _LOGGER.debug("Failed to download update manifest %s: %s", url, err)
+        _LOGGER.warning(
+            "Failed to download update manifest %s: HTTP %s",
+            url_for_log(url),
+            err.status,
+        )
+        return None
+    except ValueError as err:  # too large, or not JSON
+        _LOGGER.warning(
+            "Failed to read update manifest %s: %s",
+            url_for_log(url),
+            safe_label_str(str(err), _MAX_LOG_LEN),
+        )
+        return None
+    except (aiohttp.ClientError, TimeoutError, OSError) as err:
+        _LOGGER.debug(
+            "Failed to download update manifest %s: %s",
+            url_for_log(url),
+            type(err).__name__,
+        )
         return None
     if result is None:  # unchanged
-        if cached is not None:
+        # Another download may have evicted it meanwhile
+        if url in _manifest_cache:
             _manifest_cache.move_to_end(url)
         return cached
     entry = _manifest_cache[url] = _parse_manifest(*result)
@@ -207,16 +259,20 @@ async def _fetch(url: str) -> _CachedManifest | None:
     return entry
 
 
-def _drop_in_flight(url: str, _task: asyncio.Task[_CachedManifest | None]) -> None:
-    _in_flight.pop(url, None)
+def _drop_in_flight(
+    key: tuple[asyncio.AbstractEventLoop, str],
+    _task: asyncio.Task[_CachedManifest | None],
+) -> None:
+    _in_flight.pop(key, None)
 
 
 def _start_fetch(url: str) -> asyncio.Task[_CachedManifest | None]:
-    """Return the download of url in flight, starting one if there is none."""
-    if (task := _in_flight.get(url)) is not None:
+    """Return the download of url in flight on this loop, starting one if there is none."""
+    key = (asyncio.get_running_loop(), url)
+    if (task := _in_flight.get(key)) is not None:
         return task
     task = create_eager_task(_fetch(url))
     if not task.done():
-        _in_flight[url] = task
-        task.add_done_callback(partial(_drop_in_flight, url))
+        _in_flight[key] = task
+        task.add_done_callback(partial(_drop_in_flight, key))
     return task

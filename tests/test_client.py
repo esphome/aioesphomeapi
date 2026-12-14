@@ -150,6 +150,7 @@ from aioesphomeapi.core import (
     BluetoothGATTAPIError,
     ConnectionNotEstablishedAPIError,
     PingFailedAPIError,
+    SocketClosedAPIError,
     TimeoutAPIError,
     UnhandledAPIConnectionError,
 )
@@ -728,11 +729,17 @@ async def test_update_checks_answered_before_the_hello(
 
 
 @pytest.mark.parametrize(
-    ("connected", "want_summary"),
-    [(True, True), (True, False), (False, True)],
+    ("send_error", "want_summary"),
+    [
+        (None, True),
+        (None, False),
+        # Closed during the download: logged, not raised from the task
+        (ConnectionNotEstablishedAPIError("closed"), True),
+        (SocketClosedAPIError("closed"), True),
+    ],
 )
 async def test_update_check_request_answered(
-    auth_client: APIClient, connected: bool, want_summary: bool
+    auth_client: APIClient, send_error: Exception | None, want_summary: bool
 ) -> None:
     connection = auth_client._connection
     gate = asyncio.Event()
@@ -749,8 +756,7 @@ async def test_update_check_request_answered(
         )
         # The download does not hold up the connection
         send.assert_not_called()
-        if not connected:
-            send.side_effect = ConnectionNotEstablishedAPIError("closed")
+        send.side_effect = send_error
         gate.set()
         await asyncio.gather(*auth_client._background_tasks)
     send.assert_called_once_with(

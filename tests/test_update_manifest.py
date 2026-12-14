@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sys
 from typing import Any
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
+import aiohttp
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 import pytest
@@ -116,7 +118,12 @@ async def test_answered_from_the_manifest(
         (_check(), []),
         (_check(), OSError("offline")),
         (_check(), json.JSONDecodeError("bad", "", 0)),
-        (_check(), ImportError()),
+        (_check(), aiohttp.ClientConnectionError()),
+        (_check(), TimeoutError()),
+        (
+            _check(),
+            aiohttp.ClientResponseError(MagicMock(), (), status=404),
+        ),
     ],
 )
 async def test_no_answer(request_: UpdateCheckRequest, manifest: Any) -> None:
@@ -277,3 +284,106 @@ async def test_download_manifest() -> None:
             await update_manifest._download_manifest(
                 str(server.make_url("/missing.json")), None, None
             )
+
+
+async def test_unexpected_error_is_raised() -> None:
+    download = AsyncMock(side_effect=RuntimeError("bug"))
+    with (
+        patch.object(update_manifest, "_download_manifest", download),
+        pytest.raises(RuntimeError, match="bug"),
+    ):
+        await answer_update_check(_check())
+
+
+@pytest.mark.parametrize(
+    ("error", "level", "text"),
+    [
+        (
+            aiohttp.ClientResponseError(MagicMock(), (), status=404),
+            "WARNING",
+            "HTTP 404",
+        ),
+        (json.JSONDecodeError("bad", "", 0), "WARNING", "bad"),
+        (aiohttp.ClientConnectionError(), "DEBUG", "ClientConnectionError"),
+    ],
+)
+async def test_download_errors_logged(
+    caplog: pytest.LogCaptureFixture, error: Exception, level: str, text: str
+) -> None:
+    caplog.set_level("DEBUG", logger=update_manifest.__name__)
+    url = "https://user:secret@example.invalid/manifest.json?token=abc"
+    download = AsyncMock(side_effect=error)
+    with patch.object(update_manifest, "_download_manifest", download):
+        await answer_update_check(_check(manifest_url=url))
+    (record,) = (r for r in caplog.records if r.name == update_manifest.__name__)
+    assert record.levelname == level
+    assert text in record.getMessage()
+    assert "https://example.invalid/manifest.json" in record.getMessage()
+    assert "secret" not in caplog.text
+    assert "token" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("url", "logged"),
+    [
+        ("https://u:p@host:8443/a/m.json?t=1#f", "https://host:8443/a/m.json"),
+        ("http://host/m\x1b[31m.json", "http://host/m[31m.json"),
+        ("https://host:99999/m.json", "<invalid URL>"),
+    ],
+)
+def test_url_for_log(url: str, logged: str) -> None:
+    assert update_manifest.url_for_log(url) == logged
+
+
+async def test_unchanged_after_eviction_keeps_the_answer() -> None:
+    other = "https://example.invalid/other.json"
+    gate = asyncio.Event()
+
+    async def download(url: str, *_: str | None) -> Any:
+        if url == URL and update_manifest._manifest_cache.get(URL) is not None:
+            await gate.wait()
+            return None  # unchanged
+        return MANIFEST, '"v1"', None
+
+    with (
+        patch.object(update_manifest, "_download_manifest", download),
+        patch.object(update_manifest, "_CACHE_SIZE", 1),
+    ):
+        await answer_update_check(_check())
+        recheck = asyncio.create_task(answer_update_check(_check()))
+        await asyncio.sleep(0)
+        # Evicts URL while its recheck waits for the 304
+        await answer_update_check(_check(manifest_url=other))
+        gate.set()
+        reply, _ = await recheck
+    assert reply is not None
+    assert reply.latest_version == "2.0.0"
+
+
+def test_aiohttp_available_needs_an_import() -> None:
+    update_manifest.aiohttp_available.cache_clear()
+    try:
+        with patch.dict(sys.modules, {"aiohttp": None}):
+            assert not update_manifest.aiohttp_available()
+    finally:
+        update_manifest.aiohttp_available.cache_clear()
+    assert update_manifest.aiohttp_available()
+
+
+async def test_checks_on_two_event_loops_do_not_share_a_download() -> None:
+    main_loop = asyncio.get_running_loop()
+    gate = asyncio.Event()
+
+    async def download(url: str, *_: str | None) -> Any:
+        if asyncio.get_running_loop() is main_loop:
+            await gate.wait()
+        return MANIFEST, None, None
+
+    with patch.object(update_manifest, "_download_manifest", download):
+        first = asyncio.create_task(answer_update_check(_check()))
+        await asyncio.sleep(0)
+        # A check of the same URL on another thread's loop, while the first is in flight
+        other, _ = await asyncio.to_thread(asyncio.run, answer_update_check(_check()))
+        gate.set()
+        reply, _ = await first
+    assert other == reply == _answer()
