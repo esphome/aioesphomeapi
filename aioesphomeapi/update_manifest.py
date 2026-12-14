@@ -9,7 +9,7 @@ from functools import cache, partial
 import json
 import logging
 import threading
-from typing import TYPE_CHECKING, Any, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple, TypeGuard
 from urllib.parse import urlsplit, urlunsplit
 
 from ._sanitize import safe_label_str
@@ -68,14 +68,24 @@ _in_flight: dict[
 class UpdateChecks:
     """The update checks of one connection: the ones running, and their answers."""
 
-    __slots__ = ("_answers", "_capped", "_pending", "_pending_count")
+    __slots__ = ("_answers", "_capped", "_latest", "_pending", "_pending_count")
 
     def __init__(self) -> None:
         # (key, device_id) -> (latest_version, release_summary), oldest first
         self._answers: OrderedDict[tuple[int, int], tuple[str, str]] = OrderedDict()
+        # (key, device_id) -> request_id of the newest check asked, oldest first
+        self._latest: OrderedDict[tuple[int, int], int] = OrderedDict()
         self._pending: dict[str, int] = {}  # manifest URL -> checks running
         self._pending_count = 0
         self._capped = False
+
+    def asked(self, key: int, device_id: int, request_id: int) -> None:
+        """Note the newest check asked for an entity; only its answer is kept."""
+        entity = (key, device_id)
+        self._latest[entity] = request_id
+        self._latest.move_to_end(entity)
+        if len(self._latest) > MAX_ANSWERS:
+            self._latest.popitem(last=False)
 
     def start(self, url: str) -> bool:
         """Count a check of url as running, or return False when over a cap."""
@@ -106,17 +116,24 @@ class UpdateChecks:
         """Return the number of checks running."""
         return self._pending_count
 
-    def remember(self, key: int, device_id: int, version: str, summary: str) -> None:
-        """Keep the answer for an entity, dropping the oldest beyond MAX_ANSWERS."""
+    def remember(
+        self, key: int, device_id: int, request_id: int, version: str, summary: str
+    ) -> None:
+        """Keep the answer to the entity's newest check, dropping the oldest beyond MAX_ANSWERS."""
         entity = (key, device_id)
+        # An older check that finished last; the device ignores its answer too
+        if self._latest.get(entity) != request_id:
+            return
         self._answers[entity] = (version, summary)
         self._answers.move_to_end(entity)
         if len(self._answers) > MAX_ANSWERS:
             self._answers.popitem(last=False)
 
-    def forget(self, key: int, device_id: int) -> None:
-        """Drop the answer for an entity, as the device was told the check failed."""
-        self._answers.pop((key, device_id), None)
+    def forget(self, key: int, device_id: int, request_id: int) -> None:
+        """Drop the entity's answer, as its newest check was answered empty."""
+        entity = (key, device_id)
+        if self._latest.get(entity) == request_id:
+            self._answers.pop(entity, None)
 
     def summary(self, key: int, device_id: int, version: str) -> str:
         """Return the release notes answered for the entity's version, or ""."""
@@ -129,7 +146,8 @@ def aiohttp_available() -> bool:
     """Return whether aiohttp, which downloads the manifests, can be imported."""
     try:
         import aiohttp  # noqa: F401, PLC0415
-    except ImportError:
+    except ImportError as err:
+        _LOGGER.debug("Update checks are off, aiohttp cannot be imported: %s", err)
         return False
     return True
 
@@ -244,18 +262,23 @@ async def _download_manifest(
                 resp.headers.get("ETag"),
                 resp.headers.get("Last-Modified"),
             )
+        if etag is None and last_modified is None:
+            # Nothing to validate: reusing a cached copy could be stale
+            msg = "not modified answer to a request without validators"
+            raise ValueError(msg)
         if not resp.history:
             return None
     # The validators were for the URL itself, not where it now redirects
-    if etag is None and last_modified is None:
-        msg = "redirected to a not modified answer without asking"
-        raise ValueError(msg)
     return await _download_manifest(url, None, None)
 
 
 async def _read_body(resp: ClientResponse) -> bytearray:
     """Return the body of a successful, uncompressed response, up to MAX_MANIFEST_BYTES."""
     resp.raise_for_status()
+    # As the device, which takes a manifest only from a 200
+    if resp.status != 200:
+        msg = f"HTTP {resp.status} is not a manifest"
+        raise ValueError(msg)
     if resp.headers.get("Content-Encoding", "identity").lower() != "identity":
         msg = "manifest is compressed although identity was asked for"
         raise ValueError(msg)
@@ -268,10 +291,21 @@ async def _read_body(resp: ClientResponse) -> bytearray:
     return body
 
 
+def _is_text(value: Any) -> TypeGuard[str]:
+    """Whether value is a string that can be sent, which a lone surrogate cannot."""
+    if not isinstance(value, str):
+        return False
+    try:
+        value.encode()
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
 def _ota_field(ota: Any, name: str, url: str) -> str:
     if not isinstance(ota, dict) or (value := ota.get(name)) is None:
         return ""
-    if isinstance(value, str):
+    if _is_text(value):
         return value
     _LOGGER.debug(
         "Update manifest %s has an ota %s that is not text", url_for_log(url), name
@@ -308,13 +342,13 @@ def _parse_manifest(
     if (
         not isinstance(manifest, dict)
         or not isinstance(manifest.get("builds"), list)
-        or not isinstance(version := manifest.get("version"), str)
+        or not _is_text(version := manifest.get("version"))
     ):
         return _CachedManifest("", None, {}, etag, last_modified)
     name = manifest.get("name")
     return _CachedManifest(
         version,
-        name if isinstance(name, str) else None,
+        name if _is_text(name) else None,
         _builds_from_manifest(manifest, url),
         etag,
         last_modified,
@@ -366,13 +400,6 @@ async def _fetch(url: str) -> _CachedManifest | None:
             "Unexpected error downloading update manifest %s",
             url_for_log(url),
             traceback=True,
-        )
-        return None
-    if result is None and cached is None:
-        _log_failure(
-            url,
-            "Update manifest %s answered unchanged to a first download",
-            url_for_log(url),
         )
         return None
     with _cache_lock:  # the cache is shared by the event loops of all threads

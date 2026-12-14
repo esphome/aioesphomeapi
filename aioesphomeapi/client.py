@@ -2364,6 +2364,7 @@ class APIClient(APIClientBase):
     def _on_update_check_request(
         self, connection: APIConnection, checks: UpdateChecks, msg: UpdateCheckRequest
     ) -> None:
+        checks.asked(msg.key, msg.device_id, msg.request_id)
         if not checks.start(msg.manifest_url):
             # The device downloads the manifest itself; a warning once per connection
             _LOGGER.log(
@@ -2383,7 +2384,13 @@ class APIClient(APIClientBase):
         try:
             reply, summary = await answer_update_check(msg)
             if reply is not None:
-                checks.remember(msg.key, msg.device_id, reply.latest_version, summary)
+                checks.remember(
+                    msg.key,
+                    msg.device_id,
+                    msg.request_id,
+                    reply.latest_version,
+                    summary,
+                )
         except Exception:
             _LOGGER.exception(
                 "%s: Failed to check update manifest %s",
@@ -2406,7 +2413,7 @@ class APIClient(APIClientBase):
         # "could not check". It may ask before the connection finishes, after the hello.
         if reply is None:
             # The device may now download the manifest itself; notes come from that
-            checks.forget(msg.key, msg.device_id)
+            checks.forget(msg.key, msg.device_id, msg.request_id)
             reply = UpdateCheckResultRequest(
                 key=msg.key, device_id=msg.device_id, request_id=msg.request_id
             )

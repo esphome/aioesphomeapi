@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import copy
 from datetime import timedelta
 from functools import partial
 import itertools
@@ -841,6 +842,45 @@ async def test_empty_answer_forgets_the_notes(
         ).SerializeToString(),
     )
     assert on_state.call_args.args[0].release_summary == ""
+
+
+@pytest.mark.parametrize("older_fails", [False, True])
+async def test_older_check_finishing_last_keeps_the_newest_notes(
+    auth_client: APIClient, older_fails: bool
+) -> None:
+    on_state = MagicMock()
+    _subscribe(auth_client, on_state)
+    gates = {"old": asyncio.Event(), "new": asyncio.Event()}
+
+    async def download(url: str, *_: str | None) -> Any:
+        which = url.rsplit("?", 1)[1]
+        await gates[which].wait()
+        if which == "old" and older_fails:
+            raise aiohttp.ClientConnectionError
+        manifest = copy.deepcopy(UPDATE_CHECK_MANIFEST)
+        manifest["builds"][0]["ota"]["summary"] = f"{which} notes"
+        return manifest, None, None
+
+    with patch.object(update_manifest_module, "_download_manifest", download):
+        # Asked again for the same entity, as after a new source URL
+        for request_id, which in ((1, "old"), (2, "new")):
+            auth_client._connection.process_packet(
+                165,
+                _update_check_request(
+                    request_id=request_id, manifest_url=f"{URL_MANIFEST}?{which}"
+                ).SerializeToString(),
+            )
+        gates["new"].set()
+        await asyncio.sleep(0)
+        gates["old"].set()
+        await asyncio.gather(*auth_client._background_tasks)
+    auth_client._connection.process_packet(
+        117,
+        UpdateStateResponse(
+            key=1, device_id=2, latest_version="2.0.0"
+        ).SerializeToString(),
+    )
+    assert on_state.call_args.args[0].release_summary == "new notes"
 
 
 async def test_refused_update_checks_warn_once(

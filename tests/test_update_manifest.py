@@ -318,6 +318,8 @@ async def test_download_manifest() -> None:
             return web.Response(status=302, headers={"Location": "/unchanged.json"})
         if request.path == "/unchanged.json":
             return web.Response(status=304)
+        if request.path == "/accepted.json":
+            return web.Response(status=202, body=body)
         if request.path == "/gzip.json":
             # Sent compressed even though identity was asked for
             return web.Response(
@@ -371,6 +373,16 @@ async def test_download_manifest() -> None:
             await update_manifest._download_manifest(
                 str(server.make_url("/redirect-unchanged.json")), None, None
             )
+        # A 304 to a request that asked nothing cannot validate a cached copy
+        with pytest.raises(ValueError, match="not modified"):
+            await update_manifest._download_manifest(
+                str(server.make_url("/unchanged.json")), None, None
+            )
+        # As the device, only a 200 carries a manifest
+        with pytest.raises(ValueError, match="HTTP 202"):
+            await update_manifest._download_manifest(
+                str(server.make_url("/accepted.json")), None, None
+            )
     assert set(encodings) == {"identity"}
 
 
@@ -388,20 +400,6 @@ async def test_unexpected_error_is_logged(caplog: pytest.LogCaptureFixture) -> N
         ("DEBUG", False),
     ]
     assert "Unexpected error downloading update manifest" in records[0].getMessage()
-
-
-async def test_unchanged_first_download_is_logged(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    caplog.set_level("DEBUG", logger=update_manifest.__name__)
-    with patch.object(
-        update_manifest, "_download_manifest", AsyncMock(return_value=None)
-    ):
-        for _ in range(2):
-            assert await answer_update_check(_check()) == NO_ANSWER
-    # A warning once, then debug while it keeps answering so
-    assert _levels(caplog) == ["WARNING", "DEBUG"]
-    assert caplog.text.count("answered unchanged to a first download") == 2
 
 
 @pytest.mark.parametrize(
@@ -503,21 +501,42 @@ async def test_checks_on_two_event_loops_do_not_share_a_download() -> None:
     assert other == reply == _answer()
 
 
+def _answered(
+    checks: update_manifest.UpdateChecks, key: int, summary: str, request_id: int = 1
+) -> None:
+    checks.asked(key, 0, request_id)
+    checks.remember(key, 0, request_id, "2.0.0", summary)
+
+
 def test_answers_kept_are_capped() -> None:
     checks = update_manifest.UpdateChecks()
     for key in range(update_manifest.MAX_ANSWERS + 1):
-        checks.remember(key, 0, "2.0.0", f"notes {key}")
+        _answered(checks, key, f"notes {key}")
     # The oldest is dropped
     assert checks.summary(0, 0, "2.0.0") == ""
     assert checks.summary(1, 0, "2.0.0") == "notes 1"
     assert checks.summary(1, 0, "3.0.0") == ""
     # Remembering again makes it the newest
-    checks.remember(1, 0, "2.0.0", "again")
-    checks.remember(1000, 0, "2.0.0", "")
+    _answered(checks, 1, "again")
+    _answered(checks, 1000, "")
     assert checks.summary(1, 0, "2.0.0") == "again"
-    checks.forget(1, 0)
-    checks.forget(1, 0)
+    checks.forget(1, 0, 1)
+    checks.forget(1, 0, 1)
     assert checks.summary(1, 0, "2.0.0") == ""
+
+
+@pytest.mark.parametrize("older_fails", [False, True])
+def test_only_the_newest_check_changes_the_answer(older_fails: bool) -> None:
+    checks = update_manifest.UpdateChecks()
+    checks.asked(1, 0, 1)
+    checks.asked(1, 0, 2)  # asked again, as after a new source URL
+    checks.remember(1, 0, 2, "2.0.0", "newest")
+    # The older check finishes last; the device ignores its answer, and so is it here
+    if older_fails:
+        checks.forget(1, 0, 1)
+    else:
+        checks.remember(1, 0, 1, "2.0.0", "older")
+    assert checks.summary(1, 0, "2.0.0") == "newest"
 
 
 async def test_failing_urls_kept_are_capped(caplog: pytest.LogCaptureFixture) -> None:
@@ -527,3 +546,31 @@ async def test_failing_urls_kept_are_capped(caplog: pytest.LogCaptureFixture) ->
             await answer_update_check(_check(manifest_url=url))
     # The first URL was dropped by the second, so its next failure is a warning again
     assert _levels(caplog) == ["WARNING", "WARNING", "WARNING"]
+
+
+@pytest.mark.parametrize(
+    ("field", "answered"),
+    [
+        # A lone surrogate cannot be sent in a protobuf string
+        ("summary", True),
+        ("name", False),
+        ("version", False),
+    ],
+)
+async def test_text_that_cannot_be_sent(field: str, answered: bool) -> None:
+    manifest: dict[str, Any] = {
+        **MANIFEST,
+        "builds": [
+            {
+                "chipFamily": "ESP32-S3",
+                "ota": {"path": "b.bin", "md5": "bb", "summary": "\ud800"},
+            }
+        ],
+    }
+    if field != "summary":
+        manifest[field] = "\ud800"
+    download = AsyncMock(return_value=(manifest, None, None))
+    with patch.object(update_manifest, "_download_manifest", download):
+        reply, summary = await answer_update_check(_check())
+    assert (reply is not None) is answered
+    assert summary == ""
