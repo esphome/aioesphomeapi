@@ -52,6 +52,16 @@ class _CachedManifest:
     etag: str | None
     last_modified: str | None
     warned: set[str] = field(default_factory=set)  # chip families already logged
+    size_warned: bool = False  # a reply too large for the device already logged
+
+    def log_too_large(self, msg: str, url: str) -> None:
+        """Log a reply too large for the device: a warning once per download, then debug."""
+        _LOGGER.log(
+            logging.DEBUG if self.size_warned else logging.WARNING,
+            msg,
+            url_for_log(url),
+        )
+        self.size_warned = True
 
 
 # The last download of each manifest URL, revalidated with a conditional GET on every check
@@ -71,8 +81,8 @@ class UpdateChecks:
     __slots__ = ("_answers", "_capped", "_latest", "_pending", "_pending_count")
 
     def __init__(self) -> None:
-        # (key, device_id) -> (latest_version, release_summary), oldest first
-        self._answers: OrderedDict[tuple[int, int], tuple[str, str]] = OrderedDict()
+        # (key, device_id) -> (latest_version, release_summary)
+        self._answers: dict[tuple[int, int], tuple[str, str]] = {}
         # (key, device_id) -> request_id of the newest check asked, oldest first
         self._latest: OrderedDict[tuple[int, int], int] = OrderedDict()
         self._pending: dict[str, int] = {}  # manifest URL -> checks running
@@ -85,7 +95,8 @@ class UpdateChecks:
         self._latest[entity] = request_id
         self._latest.move_to_end(entity)
         if len(self._latest) > MAX_ANSWERS:
-            self._latest.popitem(last=False)
+            # Its answer goes too: no later answer could replace or drop it
+            self._answers.pop(self._latest.popitem(last=False)[0], None)
 
     def start(self, url: str) -> bool:
         """Count a check of url as running, or return False when over a cap."""
@@ -119,15 +130,15 @@ class UpdateChecks:
     def remember(
         self, key: int, device_id: int, request_id: int, version: str, summary: str
     ) -> None:
-        """Keep the answer to the entity's newest check, dropping the oldest beyond MAX_ANSWERS."""
+        """Keep the answer to the entity's newest check.
+
+        Bounded, as only entities with a request kept (at most MAX_ANSWERS) have one.
+        """
         entity = (key, device_id)
         # An older check that finished last; the device ignores its answer too
         if self._latest.get(entity) != request_id:
             return
         self._answers[entity] = (version, summary)
-        self._answers.move_to_end(entity)
-        if len(self._answers) > MAX_ANSWERS:
-            self._answers.popitem(last=False)
 
     def forget(self, key: int, device_id: int, request_id: int) -> None:
         """Drop the entity's answer, as its newest check was answered empty."""
@@ -221,14 +232,13 @@ async def answer_update_check(
         reply.release_summary = build.summary
         if reply.ByteSize() > MAX_REPLY_BYTES:
             # Empty, so the device downloads the manifest itself and keeps the notes it wants
-            _LOGGER.debug(
-                "Release notes in %s are too long to send to the device",
-                url_for_log(url),
+            manifest.log_too_large(
+                "Release notes in %s are too long to send to the device", url
             )
             return None, ""
     if reply.ByteSize() > MAX_REPLY_BYTES:
-        _LOGGER.warning(
-            "Update manifest %s has fields too long for the device", url_for_log(url)
+        manifest.log_too_large(
+            "Update manifest %s has fields too long for the device", url
         )
         return None, ""
     return reply, build.summary

@@ -574,3 +574,56 @@ async def test_text_that_cannot_be_sent(field: str, answered: bool) -> None:
         reply, summary = await answer_update_check(_check())
     assert (reply is not None) is answered
     assert summary == ""
+
+
+def test_answer_dropped_with_its_request() -> None:
+    checks = update_manifest.UpdateChecks()
+    _answered(checks, 0, "notes")
+    # Checks asked for other entities push its request out; its answer goes with it
+    for key in range(1, update_manifest.MAX_ANSWERS + 1):
+        checks.asked(key, 0, 1)
+    assert checks.summary(0, 0, "2.0.0") == ""
+
+
+@pytest.mark.parametrize(
+    ("manifest", "want_summary", "text"),
+    [
+        (
+            {
+                **MANIFEST,
+                "builds": [
+                    {
+                        "chipFamily": "ESP32-S3",
+                        "ota": {
+                            "path": "b.bin",
+                            "md5": "bb",
+                            "summary": "x" * update_manifest.MAX_REPLY_BYTES,
+                        },
+                    }
+                ],
+            },
+            True,
+            "Release notes in",
+        ),
+        (
+            {**MANIFEST, "name": "x" * update_manifest.MAX_REPLY_BYTES},
+            False,
+            "has fields too long",
+        ),
+    ],
+    ids=["notes", "fields"],
+)
+async def test_too_large_for_the_device_warns_once(
+    caplog: pytest.LogCaptureFixture, manifest: Any, want_summary: bool, text: str
+) -> None:
+    caplog.set_level("DEBUG", logger=update_manifest.__name__)
+    download = AsyncMock(side_effect=[(manifest, '"v1"', None), None])
+    with patch.object(update_manifest, "_download_manifest", download):
+        for _ in range(2):
+            assert (
+                await answer_update_check(_check(want_summary=want_summary))
+                == NO_ANSWER
+            )
+    # A warning once per download of the manifest, then debug
+    assert _levels(caplog) == ["WARNING", "DEBUG"]
+    assert caplog.text.count(text) == 2
