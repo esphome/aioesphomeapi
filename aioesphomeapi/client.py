@@ -480,14 +480,15 @@ class APIClient(APIClientBase):
             msg = f"Already connected to {self.log_name}!"
             raise APIConnectionError(msg)
         self._update_check_answers = {}
-        self._connection = APIConnection(
+        connection = self._connection = APIConnection(
             self._params,
             partial(self._on_stop, on_stop),
             self._debug_enabled,
             self.log_name,
             log_errors=log_errors,
         )
-        return self._connection
+        self._answer_update_checks_on(connection)
+        return connection
 
     async def start_resolve_host(
         self,
@@ -800,7 +801,7 @@ class APIClient(APIClientBase):
     def subscribe_states(self, on_state: Callable[[EntityState], None]) -> None:
         """Subscribe to state updates."""
         connection = self._get_connection()
-        self._add_update_callbacks(connection, on_state)
+        self._add_update_state_callback(connection, on_state)
         connection.send_message_callback_response(
             SubscribeStatesRequest(),
             partial(on_state_msg, on_state, {}),
@@ -1941,7 +1942,7 @@ class APIClient(APIClientBase):
             partial(on_state_msg, on_state, {}),
             _STATE_MSG_TYPES_EXCEPT_UPDATE,
         )
-        self._add_update_callbacks(connection, on_state)
+        self._add_update_state_callback(connection, on_state)
         connection.add_message_callback(
             partial(on_home_assistant_action_request, on_service_call),
             (HomeassistantActionRequest,),
@@ -2347,26 +2348,34 @@ class APIClient(APIClientBase):
             UpdateCommandRequest(key=key, command=command, device_id=device_id)
         )
 
-    def _add_update_callbacks(
+    def _add_update_state_callback(
         self, connection: APIConnection, on_state: Callable[[EntityState], None]
     ) -> None:
-        """Fill the release notes of update states, and answer update checks with aiohttp."""
         connection.add_message_callback(
             partial(_on_update_state_msg, on_state, self._update_check_answers),
             (UpdateStateResponse,),
         )
-        # The device asks a 1.21 client that subscribed to states; the hello says 1.21 only with aiohttp
+
+    def _answer_update_checks_on(self, connection: APIConnection) -> None:
+        """Answer the update checks the device sends, as the hello offers with aiohttp."""
         if aiohttp_available():
-            # A bound method is equal to itself, so subscribing again adds no second handler
             connection.add_message_callback(
-                self._on_update_check_request, (UpdateCheckRequest,)
+                partial(
+                    self._on_update_check_request,
+                    connection,
+                    self._update_check_answers,
+                ),
+                (UpdateCheckRequest,),
             )
 
-    def _on_update_check_request(self, msg: UpdateCheckRequest) -> None:
-        if TYPE_CHECKING:
-            assert self._connection is not None
+    def _on_update_check_request(
+        self,
+        connection: APIConnection,
+        answers: dict[tuple[int, int], tuple[str, str]],
+        msg: UpdateCheckRequest,
+    ) -> None:
         self._create_background_task(
-            self._answer_update_check(self._connection, self._update_check_answers, msg)
+            self._answer_update_check(connection, answers, msg)
         )
 
     async def _answer_update_check(

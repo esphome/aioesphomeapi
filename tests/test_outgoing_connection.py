@@ -20,7 +20,7 @@ from aioesphomeapi.core import (
     APIConnectionError,
     InvalidEncryptionKeyAPIError,
 )
-from aioesphomeapi.model import DeviceInfo
+from aioesphomeapi.model import ClientFeature, DeviceInfo
 from aioesphomeapi.outgoing_connection import (
     _MAX_INFO_KEYS_LOGGED,
     _MAX_PENDING,
@@ -282,6 +282,7 @@ def test_make_hello_request_flag() -> None:
     flagged = _make_hello_request("client", True)
     assert flagged.api_version_major == 1
     assert flagged.api_version_minor == 21
+    assert flagged.client_features == ClientFeature.UPDATE_CHECKS
     assert flagged.outgoing_connection_target is True
     round_trip = HelloRequest.FromString(flagged.SerializeToString())
     assert round_trip.outgoing_connection_target is True
@@ -295,7 +296,9 @@ def test_make_hello_request_flag() -> None:
 def test_make_hello_request_without_aiohttp() -> None:
     # Without aiohttp the client cannot check manifests for the device
     with patch("aioesphomeapi.connection.aiohttp_available", return_value=False):
-        assert _make_hello_request("client", False).api_version_minor == 20
+        hello = _make_hello_request("client", False)
+    assert hello.api_version_minor == 20
+    assert hello.client_features == 0
 
 
 async def test_api_client_outgoing_connection_target_param() -> None:

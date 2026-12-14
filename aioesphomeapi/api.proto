@@ -121,6 +121,10 @@ message HelloRequest {
   // (see api: outgoing_connection:). The device remembers this client's
   // address as the target to dial when no such client is connected.
   bool outgoing_connection_target = 4 [(field_ifdef) = "USE_API_OUTGOING_CONNECTION"];
+
+  // What the client can do, as bits:
+  // CLIENT_FEATURE_UPDATE_CHECKS = 1 << 0: answers UpdateCheckRequest
+  uint32 client_features = 5;
 }
 
 // Confirmation of successful connection request.
@@ -2811,7 +2815,8 @@ message UpdateCommandRequest {
   uint32 device_id = 3 [(field_ifdef) = "USE_DEVICES"];
 }
 
-// Sent to a 1.21+ client that subscribed to states, instead of the device downloading the manifest itself.
+// Sent to a client whose hello set CLIENT_FEATURE_UPDATE_CHECKS, instead of the device downloading the manifest
+// itself.
 // Asks the client to download manifest_url and answer with an UpdateCheckResultRequest for the build whose
 // chipFamily equals chip_family. want_summary asks for the build's release notes too.
 message UpdateCheckRequest {

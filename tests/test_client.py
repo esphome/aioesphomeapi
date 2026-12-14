@@ -664,9 +664,10 @@ def _update_check_request(**kwargs: Any) -> UpdateCheckRequest:
 
 
 def _subscribe(auth_client: APIClient, on_state: Callable[..., None]) -> MagicMock:
-    """Subscribe to states with sending patched out; return the send_message mock."""
+    """Answer checks and subscribe to states with sending patched out; return send_message."""
     send = patch_send(auth_client)
     auth_client._connection.send_messages = MagicMock()
+    auth_client._answer_update_checks_on(auth_client._connection)
     auth_client.subscribe_states(on_state)
     return send
 
@@ -677,36 +678,28 @@ async def _answer_check(auth_client: APIClient, request: UpdateCheckRequest) -> 
 
 
 @pytest.mark.parametrize("has_aiohttp", [True, False])
-async def test_update_checks_answered_after_subscribing_to_states(
-    auth_client: APIClient, has_aiohttp: bool
-) -> None:
-    download = AsyncMock(return_value=(UPDATE_CHECK_MANIFEST, None, None))
+async def test_update_checks_answered_on_every_connection(has_aiohttp: bool) -> None:
+    client = APIClient("host", 1234, None)
+    answer = AsyncMock(return_value=(UpdateCheckResultRequest(), ""))
     with (
         patch("aioesphomeapi.client.aiohttp_available", return_value=has_aiohttp),
-        patch.object(update_manifest_module, "_download_manifest", download),
+        patch("aioesphomeapi.client.answer_update_check", answer),
     ):
-        # Not before: a connection that has not subscribed is not asked
-        send = patch_send(auth_client)
-        await _answer_check(auth_client, _update_check_request())
-        send.assert_not_called()
-        send = _subscribe(auth_client, MagicMock())
-        await _answer_check(auth_client, _update_check_request())
-    # Without aiohttp the hello says 1.20, so the device does not ask
-    assert send.call_count == int(has_aiohttp)
+        # Registered with the connection, before its hello: the device may ask right after
+        # its HelloResponse, and no state subscription is needed
+        connection = client._create_connection(None, True)
+        connection.process_packet(165, _update_check_request().SerializeToString())
+        await asyncio.gather(*client._background_tasks)
+    # Without aiohttp the hello does not offer, so the device does not ask
+    assert answer.await_count == int(has_aiohttp)
 
 
 @pytest.mark.parametrize(
-    ("connected", "subscriptions", "want_summary"),
-    [
-        (True, 1, True),
-        (True, 1, False),
-        (False, 1, True),
-        # Subscribing again on the same connection does not answer twice
-        (True, 2, True),
-    ],
+    ("connected", "want_summary"),
+    [(True, True), (True, False), (False, True)],
 )
 async def test_update_check_request_answered(
-    auth_client: APIClient, connected: bool, subscriptions: int, want_summary: bool
+    auth_client: APIClient, connected: bool, want_summary: bool
 ) -> None:
     connection = auth_client._connection
     gate = asyncio.Event()
@@ -716,8 +709,7 @@ async def test_update_check_request_answered(
         return UPDATE_CHECK_MANIFEST, None, None
 
     with patch.object(update_manifest_module, "_download_manifest", download):
-        for _ in range(subscriptions):
-            send = _subscribe(auth_client, MagicMock())
+        send = _subscribe(auth_client, MagicMock())
         connection.process_packet(
             165,
             _update_check_request(want_summary=want_summary).SerializeToString(),
@@ -798,6 +790,7 @@ async def test_update_state_notes_on_the_combined_subscription(
 ) -> None:
     patch_send(auth_client)
     auth_client._connection.send_messages = MagicMock()
+    auth_client._answer_update_checks_on(auth_client._connection)
     on_state = MagicMock()
     auth_client.subscribe_home_assistant_states_and_services(
         on_state, MagicMock(), MagicMock()

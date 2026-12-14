@@ -56,7 +56,7 @@ from .core import (
     TimeoutAPIError,
     UnhandledAPIConnectionError,
 )
-from .model import APIVersion, message_types_to_names
+from .model import APIVersion, ClientFeature, message_types_to_names
 from .posix_tz import DSTRule as DSTRuleParsed, DSTRuleType, parse_posix_tz
 from .timezone import get_timezone
 from .update_manifest import aiohttp_available
@@ -268,9 +268,10 @@ def _make_hello_request(
     return HelloRequest(
         client_info=client_info,
         api_version_major=1,
-        # 1.21 says the client can check update manifests for the device, which needs aiohttp
+        # Checking update manifests for the device (1.21) needs aiohttp
         api_version_minor=21 if aiohttp_available() else 20,
         outgoing_connection_target=outgoing_connection_target,
+        client_features=ClientFeature.UPDATE_CHECKS if aiohttp_available() else 0,
     )
 
 
