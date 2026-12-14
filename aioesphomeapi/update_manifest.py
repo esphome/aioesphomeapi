@@ -228,6 +228,12 @@ async def answer_update_check(
         md5=build.md5,
         release_url=build.release_url,
     )
+    # The fields first, so a reply too large without the notes is not blamed on them
+    if reply.ByteSize() > MAX_REPLY_BYTES:
+        manifest.log_too_large(
+            "Update manifest %s has fields too long for the device", url
+        )
+        return None, ""
     if request.want_summary:
         reply.release_summary = build.summary
         if reply.ByteSize() > MAX_REPLY_BYTES:
@@ -236,11 +242,6 @@ async def answer_update_check(
                 "Release notes in %s are too long to send to the device", url
             )
             return None, ""
-    if reply.ByteSize() > MAX_REPLY_BYTES:
-        manifest.log_too_large(
-            "Update manifest %s has fields too long for the device", url
-        )
-        return None, ""
     return reply, build.summary
 
 

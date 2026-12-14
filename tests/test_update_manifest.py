@@ -610,8 +610,14 @@ def test_answer_dropped_with_its_request() -> None:
             False,
             "has fields too long",
         ),
+        # Too large even without the notes: the fields are named, not the notes
+        (
+            {**MANIFEST, "name": "x" * update_manifest.MAX_REPLY_BYTES},
+            True,
+            "has fields too long",
+        ),
     ],
-    ids=["notes", "fields"],
+    ids=["notes", "fields", "fields-with-notes-wanted"],
 )
 async def test_too_large_for_the_device_warns_once(
     caplog: pytest.LogCaptureFixture, manifest: Any, want_summary: bool, text: str
