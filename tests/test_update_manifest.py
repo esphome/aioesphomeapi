@@ -286,13 +286,22 @@ async def test_download_manifest() -> None:
             )
 
 
-async def test_unexpected_error_is_raised() -> None:
+async def test_unexpected_error_is_logged(caplog: pytest.LogCaptureFixture) -> None:
     download = AsyncMock(side_effect=RuntimeError("bug"))
-    with (
-        patch.object(update_manifest, "_download_manifest", download),
-        pytest.raises(RuntimeError, match="bug"),
+    with patch.object(update_manifest, "_download_manifest", download):
+        # Logged by the shared download itself, which may have no check left waiting
+        assert await answer_update_check(_check()) == NO_ANSWER
+    assert "Unexpected error downloading update manifest" in caplog.text
+
+
+async def test_unchanged_first_download_is_logged(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    with patch.object(
+        update_manifest, "_download_manifest", AsyncMock(return_value=None)
     ):
-        await answer_update_check(_check())
+        assert await answer_update_check(_check()) == NO_ANSWER
+    assert "answered unchanged to a first download" in caplog.text
 
 
 @pytest.mark.parametrize(
@@ -305,6 +314,12 @@ async def test_unexpected_error_is_raised() -> None:
         ),
         (json.JSONDecodeError("bad", "", 0), "WARNING", "bad"),
         (aiohttp.ClientConnectionError(), "DEBUG", "ClientConnectionError"),
+        # Both a ClientError and a ValueError, with the full URL in its message
+        (
+            aiohttp.InvalidURL("https://user:secret@example.invalid/x?token=abc"),
+            "DEBUG",
+            "InvalidURL",
+        ),
     ],
 )
 async def test_download_errors_logged(

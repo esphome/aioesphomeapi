@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from functools import cache, partial
 import json
 import logging
+import threading
 from typing import TYPE_CHECKING, Any, NamedTuple
 from urllib.parse import urlsplit, urlunsplit
 
@@ -26,8 +27,10 @@ MAX_MANIFEST_BYTES = 256 * 1024
 MAX_REPLY_BYTES = 8000
 _CACHE_SIZE = 32
 _MAX_LOG_LEN = 200
-# Per connection: checks answered at once (more get an empty answer), and answers kept for notes
-MAX_PENDING_CHECKS = 4
+# Per connection, beyond which a check gets an empty answer: manifest URLs being checked at once,
+# and checks at once (checks of one URL share its download), then the answers kept for notes
+MAX_PENDING_URLS = 4
+MAX_PENDING_CHECKS = 32
 MAX_ANSWERS = 64
 _MAX_WARNED = 16
 
@@ -51,6 +54,7 @@ class _CachedManifest:
 
 # The last download of each manifest URL, revalidated with a conditional GET on every check
 _manifest_cache: OrderedDict[str, _CachedManifest] = OrderedDict()
+_cache_lock = threading.Lock()
 # Keyed by event loop too: a task can only be awaited on its own loop
 _in_flight: dict[
     tuple[asyncio.AbstractEventLoop, str], asyncio.Task[_CachedManifest | None]
@@ -58,14 +62,38 @@ _in_flight: dict[
 
 
 class UpdateChecks:
-    """The update checks of one connection: how many are running, and their answers."""
+    """The update checks of one connection: the ones running, and their answers."""
 
-    __slots__ = ("_answers", "pending")
+    __slots__ = ("_answers", "_pending", "_pending_count")
 
     def __init__(self) -> None:
         # (key, device_id) -> (latest_version, release_summary), oldest first
         self._answers: OrderedDict[tuple[int, int], tuple[str, str]] = OrderedDict()
-        self.pending = 0
+        self._pending: dict[str, int] = {}  # manifest URL -> checks running
+        self._pending_count = 0
+
+    def start(self, url: str) -> bool:
+        """Count a check of url as running, or return False when over a cap."""
+        if self._pending_count >= MAX_PENDING_CHECKS or (
+            url not in self._pending and len(self._pending) >= MAX_PENDING_URLS
+        ):
+            return False
+        self._pending[url] = self._pending.get(url, 0) + 1
+        self._pending_count += 1
+        return True
+
+    def finish(self, url: str) -> None:
+        """Count a check of url as done."""
+        self._pending_count -= 1
+        if (count := self._pending[url] - 1) == 0:
+            del self._pending[url]
+        else:
+            self._pending[url] = count
+
+    @property
+    def pending(self) -> int:
+        """Return the number of checks running."""
+        return self._pending_count
 
     def remember(self, key: int, device_id: int, version: str, summary: str) -> None:
         """Keep the answer for an entity, dropping the oldest beyond MAX_ANSWERS."""
@@ -241,7 +269,7 @@ def _parse_manifest(
 
 
 async def _fetch(url: str) -> _CachedManifest | None:
-    """Download the manifest, or None when that fails; an unexpected error is raised."""
+    """Download the manifest, or None when that fails."""
     # Only reached when the hello offered checks, which needs aiohttp
     import aiohttp  # noqa: PLC0415
 
@@ -260,13 +288,7 @@ async def _fetch(url: str) -> _CachedManifest | None:
             err.status,
         )
         return None
-    except ValueError as err:  # too large, or not JSON
-        _LOGGER.warning(
-            "Failed to read update manifest %s: %s",
-            url_for_log(url),
-            safe_label_str(str(err), _MAX_LOG_LEN),
-        )
-        return None
+    # Before ValueError: aiohttp.InvalidURL is both, and its message holds the full URL
     except (aiohttp.ClientError, TimeoutError, OSError) as err:
         _LOGGER.debug(
             "Failed to download update manifest %s: %s",
@@ -274,16 +296,35 @@ async def _fetch(url: str) -> _CachedManifest | None:
             type(err).__name__,
         )
         return None
-    if result is None:  # unchanged
-        # Another download may have evicted it meanwhile
-        if url in _manifest_cache:
-            _manifest_cache.move_to_end(url)
-        return cached
-    entry = _manifest_cache[url] = _parse_manifest(*result)
-    _manifest_cache.move_to_end(url)
-    if len(_manifest_cache) > _CACHE_SIZE:
-        _manifest_cache.popitem(last=False)
-    return entry
+    except ValueError as err:  # too large, or not JSON
+        _LOGGER.warning(
+            "Failed to read update manifest %s: %s",
+            url_for_log(url),
+            safe_label_str(str(err), _MAX_LOG_LEN),
+        )
+        return None
+    except Exception:
+        # Logged here: the shared download may have no check left waiting for it
+        _LOGGER.exception(
+            "Unexpected error downloading update manifest %s", url_for_log(url)
+        )
+        return None
+    with _cache_lock:  # the cache is shared by the event loops of all threads
+        if result is None:  # unchanged
+            if cached is None:
+                _LOGGER.warning(
+                    "Update manifest %s answered unchanged to a first download",
+                    url_for_log(url),
+                )
+            # Another download may have evicted it meanwhile
+            elif url in _manifest_cache:
+                _manifest_cache.move_to_end(url)
+            return cached
+        entry = _manifest_cache[url] = _parse_manifest(*result)
+        _manifest_cache.move_to_end(url)
+        if len(_manifest_cache) > _CACHE_SIZE:
+            _manifest_cache.popitem(last=False)
+        return entry
 
 
 def _drop_in_flight(

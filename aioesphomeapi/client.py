@@ -229,12 +229,7 @@ from .model_conversions import (
     SUBSCRIBE_STATES_RESPONSE_TYPES,
 )
 from .object_id import fill_missing_object_ids
-from .update_manifest import (
-    MAX_PENDING_CHECKS,
-    UpdateChecks,
-    answer_update_check,
-    url_for_log,
-)
+from .update_manifest import UpdateChecks, answer_update_check, url_for_log
 from .util import create_eager_task
 
 if TYPE_CHECKING:
@@ -2369,7 +2364,7 @@ class APIClient(APIClientBase):
     def _on_update_check_request(
         self, connection: APIConnection, checks: UpdateChecks, msg: UpdateCheckRequest
     ) -> None:
-        if checks.pending >= MAX_PENDING_CHECKS:
+        if not checks.start(msg.manifest_url):
             _LOGGER.debug(
                 "%s: Too many update checks at once; %s not checked",
                 self.log_name,
@@ -2377,7 +2372,6 @@ class APIClient(APIClientBase):
             )
             self._send_update_check_reply(connection, msg, None)
             return
-        checks.pending += 1
         self._create_background_task(self._answer_update_check(connection, checks, msg))
 
     async def _answer_update_check(
@@ -2395,7 +2389,7 @@ class APIClient(APIClientBase):
                 url_for_log(msg.manifest_url),
             )
         finally:
-            checks.pending -= 1
+            checks.finish(msg.manifest_url)
             self._send_update_check_reply(connection, msg, reply)
 
     def _send_update_check_reply(
@@ -2416,6 +2410,13 @@ class APIClient(APIClientBase):
                 self.log_name,
                 url_for_log(msg.manifest_url),
                 err,
+            )
+        except Exception:
+            # Sent from a background task nobody awaits
+            _LOGGER.exception(
+                "%s: Failed to answer the update check of %s",
+                self.log_name,
+                url_for_log(msg.manifest_url),
             )
 
     async def execute_service(
