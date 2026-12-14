@@ -14,8 +14,6 @@ cdef bint TYPE_CHECKING
 
 cdef object CameraImageResponse, CameraState
 
-cdef object UpdateStateResponse, resolve_release_notes
-
 cdef object HomeassistantServiceCall
 
 cdef object BluetoothLEAdvertisement
@@ -37,6 +35,7 @@ cdef class APIClientBase:
     cdef public object _ir_rf
     cdef public dict _notify_callbacks
     cdef public ConnectionParams _params
+    cdef public dict _update_check_answers
     cdef public str cached_name
     cdef public str log_name
 

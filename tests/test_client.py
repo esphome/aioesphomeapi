@@ -101,7 +101,6 @@ from aioesphomeapi.api_pb2 import (
     SubscribeLogsResponse,
     SubscribeSerialProxyIdentityRequest,
     SubscribeStatesRequest,
-    SubscribeUpdateChecksRequest,
     SubscribeVoiceAssistantRequest,
     SwitchCommandRequest,
     TextCommandRequest,
@@ -641,96 +640,75 @@ async def test_subscribe_states(auth_client: APIClient) -> None:
 
 
 URL_MANIFEST = "https://example.invalid/manifest.json"
-
-
-async def test_subscribe_states_fills_release_notes(auth_client: APIClient) -> None:
-    send = patch_response_callback(auth_client)
-    on_state = MagicMock()
-    auth_client.subscribe_states(on_state)
-    with (
-        patch.object(
-            update_manifest_module,
-            "_download_manifest",
-            AsyncMock(
-                return_value=(
-                    {
-                        "version": "2.0.0",
-                        "builds": [
-                            {"chipFamily": "ESP32-S3", "ota": {"summary": "for s3"}}
-                        ],
-                    },
-                    None,
-                    None,
-                )
-            ),
-        ),
-    ):
-        await send(
-            UpdateStateResponse(
-                key=1,
-                latest_version="2.0.0",
-                manifest_url=URL_MANIFEST,
-                chip_family="ESP32-S3",
-            )
-        )
-        await asyncio.sleep(0)
-        await asyncio.sleep(0)
-    assert on_state.call_args_list[0].args[0] == UpdateState(
-        key=1, latest_version="2.0.0", manifest_url=URL_MANIFEST, chip_family="ESP32-S3"
-    )
-    assert on_state.call_args_list[-1].args[0] == UpdateState(
-        key=1,
-        latest_version="2.0.0",
-        manifest_url=URL_MANIFEST,
-        chip_family="ESP32-S3",
-        release_summary="for s3",
-    )
-
-
 UPDATE_CHECK_MANIFEST = {
     "name": "Device",
     "version": "2.0.0",
-    "builds": [{"chipFamily": "ESP32", "ota": {"path": "fw.bin", "md5": "aa"}}],
+    "builds": [
+        {
+            "chipFamily": "ESP32",
+            "ota": {"path": "fw.bin", "md5": "aa", "summary": "notes"},
+        }
+    ],
 }
 
 
-@pytest.mark.parametrize(
-    ("version", "has_aiohttp", "subscribed"),
-    [
-        (APIVersion(1, 22), True, True),
-        (APIVersion(1, 21), True, False),
-        # Without aiohttp every check would fail, and the device would never check itself
-        (APIVersion(1, 22), False, False),
-    ],
-)
-async def test_subscribe_update_checks_version(
-    auth_client: APIClient, version: APIVersion, has_aiohttp: bool, subscribed: bool
-) -> None:
-    patch_api_version(auth_client, version)
+def _update_check_request(**kwargs: Any) -> UpdateCheckRequest:
+    values: dict[str, Any] = {
+        "key": 1,
+        "manifest_url": URL_MANIFEST,
+        "chip_family": "ESP32",
+        "device_id": 2,
+    }
+    values.update(kwargs)
+    return UpdateCheckRequest(**values)
+
+
+def _subscribe(auth_client: APIClient, on_state: Callable[..., None]) -> MagicMock:
+    """Subscribe to states with sending patched out; return the send_message mock."""
     send = patch_send(auth_client)
-    with patch("aioesphomeapi.client.aiohttp_available", return_value=has_aiohttp):
-        assert auth_client.subscribe_update_checks() is subscribed
-    if subscribed:
-        send.assert_called_once_with(SubscribeUpdateChecksRequest())
-    else:
+    auth_client._connection.send_messages = MagicMock()
+    auth_client.subscribe_states(on_state)
+    return send
+
+
+async def _answer_check(auth_client: APIClient, request: UpdateCheckRequest) -> None:
+    auth_client._connection.process_packet(165, request.SerializeToString())
+    await asyncio.gather(*auth_client._background_tasks)
+
+
+@pytest.mark.parametrize("has_aiohttp", [True, False])
+async def test_update_checks_answered_after_subscribing_to_states(
+    auth_client: APIClient, has_aiohttp: bool
+) -> None:
+    download = AsyncMock(return_value=(UPDATE_CHECK_MANIFEST, None, None))
+    with (
+        patch("aioesphomeapi.client.aiohttp_available", return_value=has_aiohttp),
+        patch.object(update_manifest_module, "_download_manifest", download),
+    ):
+        # Not before: a connection that has not subscribed is not asked
+        send = patch_send(auth_client)
+        await _answer_check(auth_client, _update_check_request())
         send.assert_not_called()
+        send = _subscribe(auth_client, MagicMock())
+        await _answer_check(auth_client, _update_check_request())
+    # Without aiohttp the hello says 1.20, so the device does not ask
+    assert send.call_count == int(has_aiohttp)
 
 
 @pytest.mark.parametrize(
-    ("connected", "subscriptions"),
+    ("connected", "subscriptions", "want_summary"),
     [
-        (True, 1),
-        (False, 1),
+        (True, 1, True),
+        (True, 1, False),
+        (False, 1, True),
         # Subscribing again on the same connection does not answer twice
-        (True, 2),
+        (True, 2, True),
     ],
 )
 async def test_update_check_request_answered(
-    auth_client: APIClient, connected: bool, subscriptions: int
+    auth_client: APIClient, connected: bool, subscriptions: int, want_summary: bool
 ) -> None:
-    patch_api_version(auth_client, APIVersion(1, 22))
     connection = auth_client._connection
-    send = patch_send(auth_client)
     gate = asyncio.Event()
 
     async def download(url: str, *_: str | None) -> Any:
@@ -739,13 +717,10 @@ async def test_update_check_request_answered(
 
     with patch.object(update_manifest_module, "_download_manifest", download):
         for _ in range(subscriptions):
-            assert auth_client.subscribe_update_checks()
-        send.reset_mock()
+            send = _subscribe(auth_client, MagicMock())
         connection.process_packet(
-            166,
-            UpdateCheckRequest(
-                key=1, manifest_url=URL_MANIFEST, chip_family="ESP32", device_id=2
-            ).SerializeToString(),
+            165,
+            _update_check_request(want_summary=want_summary).SerializeToString(),
         )
         # The download does not hold up the connection
         send.assert_not_called()
@@ -761,29 +736,84 @@ async def test_update_check_request_answered(
                 title="Device",
                 firmware_url="fw.bin",
                 md5="aa",
+                release_summary="notes" if want_summary else "",
             )
         )
     else:
         send.assert_not_called()
 
 
-async def test_update_check_error_is_logged(
+async def test_update_check_error_still_answered(
     auth_client: APIClient, caplog: pytest.LogCaptureFixture
 ) -> None:
-    patch_api_version(auth_client, APIVersion(1, 22))
-    send = patch_send(auth_client)
+    send = _subscribe(auth_client, MagicMock())
     with patch(
         "aioesphomeapi.client.answer_update_check", side_effect=RuntimeError("bug")
     ):
-        auth_client.subscribe_update_checks()
-        send.reset_mock()
-        auth_client._connection.process_packet(
-            166,
-            UpdateCheckRequest(key=1, manifest_url=URL_MANIFEST).SerializeToString(),
-        )
-        await asyncio.gather(*auth_client._background_tasks)
-    send.assert_not_called()
-    assert "Failed to answer the update check" in caplog.text
+        await _answer_check(auth_client, _update_check_request())
+    send.assert_called_once_with(UpdateCheckResultRequest(key=1, device_id=2))
+    assert "Failed to check update manifest" in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("answered", "state", "notes"),
+    [
+        # The device kept no notes: they come from this client's answer
+        (
+            True,
+            UpdateStateResponse(key=1, device_id=2, latest_version="2.0.0"),
+            "notes",
+        ),
+        # Notes the device sent are kept
+        (
+            True,
+            UpdateStateResponse(
+                key=1, device_id=2, latest_version="2.0.0", release_summary="own"
+            ),
+            "own",
+        ),
+        # Another release, or another entity, gets no notes from the answer
+        (True, UpdateStateResponse(key=1, device_id=2, latest_version="3.0.0"), ""),
+        (True, UpdateStateResponse(key=1, device_id=3, latest_version="2.0.0"), ""),
+        # No check answered, no notes
+        (False, UpdateStateResponse(key=1, device_id=2, latest_version="2.0.0"), ""),
+    ],
+)
+async def test_update_state_notes_from_the_check_answer(
+    auth_client: APIClient, answered: bool, state: UpdateStateResponse, notes: str
+) -> None:
+    on_state = MagicMock()
+    _subscribe(auth_client, on_state)
+    download = AsyncMock(return_value=(UPDATE_CHECK_MANIFEST, None, None))
+    with patch.object(update_manifest_module, "_download_manifest", download):
+        if answered:
+            await _answer_check(auth_client, _update_check_request())
+    auth_client._connection.process_packet(117, state.SerializeToString())
+    on_state.assert_called_once()
+    assert on_state.call_args.args[0].release_summary == notes
+
+
+async def test_update_state_notes_on_the_combined_subscription(
+    auth_client: APIClient,
+) -> None:
+    patch_send(auth_client)
+    auth_client._connection.send_messages = MagicMock()
+    on_state = MagicMock()
+    auth_client.subscribe_home_assistant_states_and_services(
+        on_state, MagicMock(), MagicMock()
+    )
+    download = AsyncMock(return_value=(UPDATE_CHECK_MANIFEST, None, None))
+    with patch.object(update_manifest_module, "_download_manifest", download):
+        await _answer_check(auth_client, _update_check_request())
+    auth_client._connection.process_packet(
+        117,
+        UpdateStateResponse(
+            key=1, device_id=2, latest_version="2.0.0"
+        ).SerializeToString(),
+    )
+    on_state.assert_called_once_with(
+        UpdateState(key=1, device_id=2, latest_version="2.0.0", release_summary="notes")
+    )
 
 
 async def test_subscribe_states_camera(auth_client: APIClient) -> None:

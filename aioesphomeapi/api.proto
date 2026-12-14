@@ -43,7 +43,6 @@ service APIConnection {
   rpc text_command (TextCommandRequest) returns (void) {}
   rpc time_command (TimeCommandRequest) returns (void) {}
   rpc update_command (UpdateCommandRequest) returns (void) {}
-  rpc subscribe_update_checks (SubscribeUpdateChecksRequest) returns (void) {}
   rpc update_check_result (UpdateCheckResultRequest) returns (void) {}
   rpc valve_command (ValveCommandRequest) returns (void) {}
   rpc water_heater_command (WaterHeaterCommandRequest) returns (void) {}
@@ -2794,10 +2793,6 @@ message UpdateStateResponse {
   string release_summary = 9;
   string release_url = 10;
   uint32 device_id = 11 [(field_ifdef) = "USE_DEVICES"];
-  // Set when an update is available and release_summary is empty: a 1.21+ client downloads the manifest
-  // and reads ota.summary of the build whose chipFamily equals chip_family
-  string manifest_url = 12;
-  string chip_family = 13 [(progmem) = true];
 }
 enum UpdateCommand {
   UPDATE_COMMAND_NONE = 0;
@@ -2816,19 +2811,11 @@ message UpdateCommandRequest {
   uint32 device_id = 3 [(field_ifdef) = "USE_DEVICES"];
 }
 
-// Sent by a 1.22+ client that checks the update manifests for the device. While one is connected, an http_request
-// update entity sends it an UpdateCheckRequest instead of downloading the manifest itself.
-message SubscribeUpdateChecksRequest {
-  option (id) = 165;
-  option (source) = SOURCE_CLIENT;
-  option (ifdef) = "USE_UPDATE_CLIENT_CHECK";
-  // Empty
-}
-
-// Asks the client to download manifest_url and answer with an UpdateCheckResultRequest within 60 seconds,
-// read from the build whose chipFamily equals chip_family. Without an answer the device asks again.
+// Sent to a 1.21+ client that subscribed to states, instead of the device downloading the manifest itself.
+// Asks the client to download manifest_url and answer with an UpdateCheckResultRequest for the build whose
+// chipFamily equals chip_family. want_summary asks for the build's release notes too.
 message UpdateCheckRequest {
-  option (id) = 166;
+  option (id) = 165;
   option (source) = SOURCE_SERVER;
   option (ifdef) = "USE_UPDATE_CLIENT_CHECK";
   option (no_delay) = true;
@@ -2836,13 +2823,14 @@ message UpdateCheckRequest {
   fixed32 key = 1 [(force) = true];
   string manifest_url = 2;
   string chip_family = 3 [(progmem) = true];
-  uint32 device_id = 4 [(field_ifdef) = "USE_DEVICES"];
+  bool want_summary = 4;
+  uint32 device_id = 5 [(field_ifdef) = "USE_DEVICES"];
 }
 
 // The manifest fields of the build for chip_family; firmware_url may be relative. An empty latest_version means
 // the client could not check.
 message UpdateCheckResultRequest {
-  option (id) = 167;
+  option (id) = 166;
   option (source) = SOURCE_CLIENT;
   option (ifdef) = "USE_UPDATE_CLIENT_CHECK";
   option (no_delay) = true;
@@ -2853,7 +2841,7 @@ message UpdateCheckResultRequest {
   string firmware_url = 4;
   string md5 = 5;
   string release_url = 6;
-  // ota.summary; the device keeps it only while something on it reads the notes
+  // ota.summary, only when the request set want_summary
   string release_summary = 7;
   uint32 device_id = 8 [(field_ifdef) = "USE_DEVICES"];
 }
