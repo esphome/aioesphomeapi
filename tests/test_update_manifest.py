@@ -415,18 +415,38 @@ async def test_download_manifest() -> None:
 
 async def test_unexpected_error_is_logged(caplog: pytest.LogCaptureFixture) -> None:
     caplog.set_level("DEBUG", logger=update_manifest.__name__)
-    download = AsyncMock(side_effect=RuntimeError("bug"))
+    download = AsyncMock(
+        side_effect=[RuntimeError("bug"), RuntimeError("bug"), KeyError("other")]
+    )
     with patch.object(update_manifest, "_download_manifest", download):
         # Logged by the shared download itself, which may have no check left waiting
-        for _ in range(2):
+        for _ in range(3):
             assert await answer_update_check(_check()) == NO_ANSWER
     records = [r for r in caplog.records if r.name == update_manifest.__name__]
-    # A traceback the first time, then debug while it keeps failing
+    # A traceback the first time, then debug with the error while it repeats; another
+    # kind of error is a warning with its traceback again
     assert [(r.levelname, bool(r.exc_info)) for r in records] == [
         ("WARNING", True),
         ("DEBUG", False),
+        ("WARNING", True),
     ]
     assert "Unexpected error downloading update manifest" in records[0].getMessage()
+    assert "RuntimeError: bug" in records[1].getMessage()
+    assert "KeyError" in records[2].getMessage()
+
+
+async def test_one_kind_of_failure_does_not_hide_another(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level("DEBUG", logger=update_manifest.__name__)
+    download = AsyncMock(side_effect=aiohttp.ClientConnectionError())
+    with patch.object(update_manifest, "_download_manifest", download):
+        with patch.object(update_manifest, "MAX_DOWNLOADS", 0):
+            await answer_update_check(_check())
+        # The download cap refused it; the first real failure still warns
+        await answer_update_check(_check())
+        await answer_update_check(_check())
+    assert _levels(caplog) == ["WARNING", "WARNING", "DEBUG"]
 
 
 @pytest.mark.parametrize(

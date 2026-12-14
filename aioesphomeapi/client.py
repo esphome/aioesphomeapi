@@ -229,7 +229,12 @@ from .model_conversions import (
     SUBSCRIBE_STATES_RESPONSE_TYPES,
 )
 from .object_id import fill_missing_object_ids
-from .update_manifest import UpdateChecks, answer_update_check, url_for_log
+from .update_manifest import (
+    UpdateChecks,
+    answer_update_check,
+    log_unexpected_error,
+    url_for_log,
+)
 from .util import create_eager_task
 
 if TYPE_CHECKING:
@@ -2391,11 +2396,11 @@ class APIClient(APIClientBase):
                     reply.latest_version,
                     summary,
                 )
-        except Exception:
-            _LOGGER.exception(
-                "%s: Failed to check update manifest %s",
-                self.log_name,
-                url_for_log(msg.manifest_url),
+        except Exception as err:  # noqa: BLE001
+            log_unexpected_error(
+                msg.manifest_url,
+                err,
+                f"{self.log_name}: Failed to check update manifest",
             )
         finally:
             # The reply first: the device waits for it

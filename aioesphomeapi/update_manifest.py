@@ -71,9 +71,10 @@ class _CachedManifest:
 _manifest_cache: OrderedDict[str, _CachedManifest] = OrderedDict()
 _cache_lock = threading.Lock()
 _in_flight_lock = threading.Lock()
-# URLs whose last check failed, oldest first: a lasting failure is a warning once, then debug
-_failing: OrderedDict[str, None] = OrderedDict()
-# URLs whose manifest has an ota field that is not text, logged as _failing is
+# (URL, kind of failure) of the failed checks, oldest first: a lasting failure is a warning
+# once, then debug; each kind warns on its own, so one cannot hide another
+_failing: OrderedDict[tuple[str, str], None] = OrderedDict()
+# URLs whose manifest has an ota field that is not text, logged the same way
 _bad_fields: OrderedDict[str, None] = OrderedDict()
 # Keyed by event loop too: a task can only be awaited on its own loop
 _in_flight: dict[
@@ -200,12 +201,13 @@ async def answer_update_check(
     url = request.manifest_url
     if not url.startswith(("https://", "http://")):
         _log_failure(
-            url, "Update manifest URL %s is not http or https", url_for_log(url)
+            url, "url", "Update manifest URL %s is not http or https", url_for_log(url)
         )
         return None, ""
     if (download := _start_fetch(url)) is None:
         _log_failure(
             url,
+            "cap",
             "Too many update manifest downloads at once; %s not checked",
             url_for_log(url),
         )
@@ -215,7 +217,10 @@ async def answer_update_check(
         return None, ""
     if not manifest.version:
         _log_failure(
-            url, "Update manifest %s is not a valid manifest", url_for_log(url)
+            url,
+            "invalid",
+            "Update manifest %s is not a valid manifest",
+            url_for_log(url),
         )
         return None, ""
     chip_family = request.chip_family
@@ -235,8 +240,7 @@ async def answer_update_check(
             safe_label_str(chip_family, _MAX_LOG_LEN),
         )
         return None, ""
-    with _cache_lock:
-        _failing.pop(url, None)
+    _clear_failures(url)
     reply = UpdateCheckResultRequest(
         key=request.key,
         device_id=request.device_id,
@@ -416,6 +420,7 @@ async def _fetch(url: str) -> _CachedManifest | None:
     except aiohttp.ClientResponseError as err:
         _log_failure(
             url,
+            "http",
             "Failed to download update manifest %s: HTTP %s",
             url_for_log(url),
             err.status,
@@ -436,25 +441,25 @@ async def _fetch(url: str) -> _CachedManifest | None:
         ) and (text := str(err)):
             reason = f"{reason}: {safe_label_str(text, _MAX_LOG_LEN)}"
         _log_failure(
-            url, "Failed to download update manifest %s: %s", url_for_log(url), reason
+            url,
+            type(err).__name__,
+            "Failed to download update manifest %s: %s",
+            url_for_log(url),
+            reason,
         )
         return None
     except ValueError as err:  # too large, compressed, or not JSON
         _log_failure(
             url,
+            "body",
             "Failed to read update manifest %s: %s",
             url_for_log(url),
             safe_label_str(str(err), _MAX_LOG_LEN),
         )
         return None
-    except Exception:  # noqa: BLE001
+    except Exception as err:  # noqa: BLE001
         # Logged here: the shared download may have no check left waiting for it
-        _log_failure(
-            url,
-            "Unexpected error downloading update manifest %s",
-            url_for_log(url),
-            traceback=True,
-        )
+        log_unexpected_error(url, err, "Unexpected error downloading update manifest")
         return None
     with _cache_lock:  # the cache is shared by the event loops of all threads
         if result is None:  # unchanged
@@ -474,26 +479,52 @@ async def _fetch(url: str) -> _CachedManifest | None:
         return entry
 
 
-def _mark(record: OrderedDict[str, None], url: str) -> bool:
-    """Add url to a warn-once record, oldest dropped past _CACHE_SIZE; return if it was in it.
+def log_unexpected_error(url: str, err: Exception, what: str) -> None:
+    """Log an unexpected error of a check of url, from inside its except block.
+
+    A warning with the traceback once per URL and error type, then debug with the error.
+    """
+    _log_failure(
+        url,
+        f"unexpected {type(err).__name__}",
+        "%s %s: %s: %s",
+        what,
+        url_for_log(url),
+        type(err).__name__,
+        safe_label_str(str(err), _MAX_LOG_LEN),
+        traceback=True,
+    )
+
+
+def _mark(record: OrderedDict[Any, None], key: Any) -> bool:
+    """Add key to a warn-once record, oldest dropped past _CACHE_SIZE; return if it was in it.
 
     Called with _cache_lock held.
     """
-    repeated = url in record
-    record[url] = None
-    record.move_to_end(url)
+    repeated = key in record
+    record[key] = None
+    record.move_to_end(key)
     if len(record) > _CACHE_SIZE:
         record.popitem(last=False)
     return repeated
 
 
-def _log_failure(url: str, msg: str, *args: Any, traceback: bool = False) -> None:
-    """Log a failed check of url as a warning, or at debug while it keeps failing.
+def _clear_failures(url: str) -> None:
+    """Forget the failures of url, as a check of it was answered; the next one warns again."""
+    with _cache_lock:
+        for failure in [failure for failure in _failing if failure[0] == url]:
+            del _failing[failure]
+
+
+def _log_failure(
+    url: str, kind: str, msg: str, *args: Any, traceback: bool = False
+) -> None:
+    """Log a failed check of url as a warning, or at debug while it keeps failing so.
 
     With traceback, the first one carries the current exception's traceback.
     """
     with _cache_lock:
-        repeated = _mark(_failing, url)
+        repeated = _mark(_failing, (url, kind))
     _LOGGER.log(
         logging.DEBUG if repeated else logging.WARNING,
         msg,

@@ -984,15 +984,25 @@ async def test_update_check_error_still_answered(
     auth_client: APIClient, caplog: pytest.LogCaptureFixture
 ) -> None:
     send = _subscribe(auth_client, MagicMock())
+    caplog.set_level("DEBUG", logger="aioesphomeapi.update_manifest")
     with patch(
         "aioesphomeapi.client.answer_update_check", side_effect=RuntimeError("bug")
     ):
-        await _answer_check(auth_client, _update_check_request())
+        for _ in range(2):
+            await _answer_check(auth_client, _update_check_request())
     # Empty answers echo the request id too
-    send.assert_called_once_with(
-        UpdateCheckResultRequest(key=1, device_id=2, request_id=3)
+    assert (
+        send.call_args_list
+        == [call(UpdateCheckResultRequest(key=1, device_id=2, request_id=3))] * 2
     )
-    assert "Failed to check update manifest" in caplog.text
+    records = [
+        r for r in caplog.records if "Failed to check update manifest" in r.message
+    ]
+    # A traceback once, then debug while the same error repeats
+    assert [(r.levelname, bool(r.exc_info)) for r in records] == [
+        ("WARNING", True),
+        ("DEBUG", False),
+    ]
 
 
 @pytest.mark.parametrize(
