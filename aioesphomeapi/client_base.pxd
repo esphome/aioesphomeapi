@@ -35,7 +35,7 @@ cdef class APIClientBase:
     cdef public object _ir_rf
     cdef public dict _notify_callbacks
     cdef public ConnectionParams _params
-    cdef public dict _update_check_answers
+    cdef public object _update_checks
     cdef public str cached_name
     cdef public str log_name
 

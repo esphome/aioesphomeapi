@@ -26,6 +26,9 @@ MAX_MANIFEST_BYTES = 256 * 1024
 MAX_REPLY_BYTES = 8000
 _CACHE_SIZE = 32
 _MAX_LOG_LEN = 200
+# Per connection: checks answered at once (more get an empty answer), and answers kept for notes
+MAX_PENDING_CHECKS = 4
+MAX_ANSWERS = 64
 _MAX_WARNED = 16
 
 
@@ -52,6 +55,30 @@ _manifest_cache: OrderedDict[str, _CachedManifest] = OrderedDict()
 _in_flight: dict[
     tuple[asyncio.AbstractEventLoop, str], asyncio.Task[_CachedManifest | None]
 ] = {}
+
+
+class UpdateChecks:
+    """The update checks of one connection: how many are running, and their answers."""
+
+    __slots__ = ("_answers", "pending")
+
+    def __init__(self) -> None:
+        # (key, device_id) -> (latest_version, release_summary), oldest first
+        self._answers: OrderedDict[tuple[int, int], tuple[str, str]] = OrderedDict()
+        self.pending = 0
+
+    def remember(self, key: int, device_id: int, version: str, summary: str) -> None:
+        """Keep the answer for an entity, dropping the oldest beyond MAX_ANSWERS."""
+        entity = (key, device_id)
+        self._answers[entity] = (version, summary)
+        self._answers.move_to_end(entity)
+        if len(self._answers) > MAX_ANSWERS:
+            self._answers.popitem(last=False)
+
+    def summary(self, key: int, device_id: int, version: str) -> str:
+        """Return the release notes answered for the entity's version, or ""."""
+        answer = self._answers.get((key, device_id))
+        return answer[1] if answer is not None and answer[0] == version else ""
 
 
 @cache

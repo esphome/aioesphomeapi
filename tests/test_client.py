@@ -772,6 +772,38 @@ async def test_update_check_request_answered(
     )
 
 
+async def test_update_checks_at_once_are_capped(auth_client: APIClient) -> None:
+    gate = asyncio.Event()
+
+    async def download(url: str, *_: str | None) -> Any:
+        await gate.wait()
+        return UPDATE_CHECK_MANIFEST, None, None
+
+    with patch.object(update_manifest_module, "_download_manifest", download):
+        send = _subscribe(auth_client, MagicMock())
+        for key in range(update_manifest_module.MAX_PENDING_CHECKS + 1):
+            auth_client._connection.process_packet(
+                165,
+                _update_check_request(
+                    key=key, manifest_url=f"{URL_MANIFEST}?{key}"
+                ).SerializeToString(),
+            )
+        # The one beyond the cap is answered empty at once
+        send.assert_called_once_with(
+            UpdateCheckResultRequest(
+                key=update_manifest_module.MAX_PENDING_CHECKS, device_id=2
+            )
+        )
+        gate.set()
+        await asyncio.gather(*auth_client._background_tasks)
+    answered = [call.args[0] for call in send.call_args_list[1:]]
+    assert sorted(reply.key for reply in answered) == list(
+        range(update_manifest_module.MAX_PENDING_CHECKS)
+    )
+    assert all(reply.latest_version == "2.0.0" for reply in answered)
+    assert auth_client._update_checks.pending == 0
+
+
 async def test_update_check_error_still_answered(
     auth_client: APIClient, caplog: pytest.LogCaptureFixture
 ) -> None:

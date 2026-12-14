@@ -387,3 +387,17 @@ async def test_checks_on_two_event_loops_do_not_share_a_download() -> None:
         gate.set()
         reply, _ = await first
     assert other == reply == _answer()
+
+
+def test_answers_kept_are_capped() -> None:
+    checks = update_manifest.UpdateChecks()
+    for key in range(update_manifest.MAX_ANSWERS + 1):
+        checks.remember(key, 0, "2.0.0", f"notes {key}")
+    # The oldest is dropped
+    assert checks.summary(0, 0, "2.0.0") == ""
+    assert checks.summary(1, 0, "2.0.0") == "notes 1"
+    assert checks.summary(1, 0, "3.0.0") == ""
+    # Remembering again makes it the newest
+    checks.remember(1, 0, "2.0.0", "again")
+    checks.remember(1000, 0, "2.0.0", "")
+    assert checks.summary(1, 0, "2.0.0") == "again"

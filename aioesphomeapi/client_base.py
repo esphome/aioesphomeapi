@@ -47,7 +47,7 @@ from .model import (
     ZWaveProxyRequest as ZWaveProxyRequestModel,
 )
 from .model_conversions import SUBSCRIBE_STATES_RESPONSE_TYPES
-from .update_manifest import aiohttp_available
+from .update_manifest import UpdateChecks, aiohttp_available
 from .util import build_log_name, create_eager_task
 from .zeroconf import ZeroconfManager
 
@@ -299,7 +299,7 @@ class APIClientBase:
         "_loop",
         "_notify_callbacks",
         "_params",
-        "_update_check_answers",
+        "_update_checks",
         "cached_name",
         "log_name",
     )
@@ -386,8 +386,7 @@ class APIClientBase:
         self._ir_rf: IrRfTransmitPacing | None = None
         self._loop = asyncio.get_running_loop()
         self._call_id_counter = itertools.count(1)
-        # (key, device_id) -> (latest_version, release_summary) of this connection's check answers
-        self._update_check_answers: dict[tuple[int, int], tuple[str, str]] = {}
+        self._update_checks = UpdateChecks()
         self._set_log_name()
 
     def set_debug(self, enabled: bool) -> None:
