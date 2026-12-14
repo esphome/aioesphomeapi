@@ -426,7 +426,14 @@ async def _fetch(url: str) -> _CachedManifest | None:
         # The cause (DNS, refused, TLS) is in the message, except for the errors that hold
         # a URL, maybe with credentials: a bad or non-http one, or where a redirect led
         reason = type(err).__name__
-        if not isinstance(err, _errors_with_url(aiohttp)) and (text := str(err)):
+        if not isinstance(
+            err,
+            (
+                aiohttp.InvalidURL,
+                aiohttp.NonHttpUrlClientError,
+                aiohttp.RedirectClientError,
+            ),
+        ) and (text := str(err)):
             reason = f"{reason}: {safe_label_str(text, _MAX_LOG_LEN)}"
         _log_failure(
             url, "Failed to download update manifest %s: %s", url_for_log(url), reason
@@ -492,15 +499,6 @@ def _log_failure(url: str, msg: str, *args: Any, traceback: bool = False) -> Non
         msg,
         *args,
         exc_info=traceback and not repeated,
-    )
-
-
-def _errors_with_url(aiohttp: Any) -> tuple[type[BaseException], ...]:
-    """Return the aiohttp errors whose message holds a URL; older aiohttp has fewer."""
-    return tuple(
-        cls
-        for name in ("InvalidURL", "NonHttpUrlClientError", "RedirectClientError")
-        if (cls := getattr(aiohttp, name, None)) is not None
     )
 
 
