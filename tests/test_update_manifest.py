@@ -188,12 +188,24 @@ async def test_ota_field_that_is_not_text(caplog: pytest.LogCaptureFixture) -> N
             }
         ],
     }
-    download = AsyncMock(return_value=(manifest, None, None))
+    # Validator-less downloads, each parsed again: bad, bad, fixed, bad again
+    download = AsyncMock(
+        side_effect=[
+            (manifest, None, None),
+            (manifest, None, None),
+            (MANIFEST, None, None),
+            (manifest, None, None),
+        ]
+    )
     with patch.object(update_manifest, "_download_manifest", download):
         reply, summary = await answer_update_check(_check())
+        for _ in range(3):
+            await answer_update_check(_check())
     assert reply is not None
     assert summary == ""
-    assert "has an ota summary that is not text" in caplog.text
+    # A warning once per URL, debug until the field is valid again
+    assert _levels(caplog) == ["WARNING", "DEBUG", "WARNING"]
+    assert "has ota fields that are not text: summary" in caplog.text
 
 
 async def test_every_check_revalidates() -> None:

@@ -69,6 +69,8 @@ _manifest_cache: OrderedDict[str, _CachedManifest] = OrderedDict()
 _cache_lock = threading.Lock()
 # URLs whose last check failed, oldest first: a lasting failure is a warning once, then debug
 _failing: OrderedDict[str, None] = OrderedDict()
+# URLs whose manifest has an ota field that is not text, logged as _failing is
+_bad_fields: OrderedDict[str, None] = OrderedDict()
 # Keyed by event loop too: a task can only be awaited on its own loop
 _in_flight: dict[
     tuple[asyncio.AbstractEventLoop, str], asyncio.Task[_CachedManifest | None]
@@ -321,19 +323,16 @@ def _is_text(value: Any) -> TypeGuard[str]:
     return True
 
 
-def _ota_field(ota: Any, name: str, url: str) -> str:
+def _ota_field(ota: Any, name: str, bad: set[str]) -> str:
     if not isinstance(ota, dict) or (value := ota.get(name)) is None:
         return ""
     if _is_text(value):
         return value
-    # Parsed once per download of the manifest, so a warning once per download
-    _LOGGER.warning(
-        "Update manifest %s has an ota %s that is not text", url_for_log(url), name
-    )
+    bad.add(name)
     return ""
 
 
-def _builds_from_manifest(manifest: dict[str, Any], url: str) -> dict[str, _Build]:
+def _builds_from_manifest(manifest: dict[str, Any], bad: set[str]) -> dict[str, _Build]:
     """Return the build of each chip family in the manifest.
 
     The first build of a chip family wins, as it is the one the device installs.
@@ -347,10 +346,10 @@ def _builds_from_manifest(manifest: dict[str, Any], url: str) -> dict[str, _Buil
         ):
             ota = build.get("ota")
             chosen[chip] = _Build(
-                _ota_field(ota, "path", url),
-                _ota_field(ota, "md5", url),
-                _ota_field(ota, "release_url", url),
-                _ota_field(ota, "summary", url),
+                _ota_field(ota, "path", bad),
+                _ota_field(ota, "md5", bad),
+                _ota_field(ota, "release_url", bad),
+                _ota_field(ota, "summary", bad),
             )
     return chosen
 
@@ -366,12 +365,27 @@ def _parse_manifest(
     ):
         return _CachedManifest("", None, {}, etag, last_modified)
     name = manifest.get("name")
+    bad: set[str] = set()
+    builds = _builds_from_manifest(manifest, bad)
+    _log_bad_fields(url, bad)
     return _CachedManifest(
-        version,
-        name if _is_text(name) else None,
-        _builds_from_manifest(manifest, url),
-        etag,
-        last_modified,
+        version, name if _is_text(name) else None, builds, etag, last_modified
+    )
+
+
+def _log_bad_fields(url: str, bad: set[str]) -> None:
+    """Log ota fields that are not text: a warning once per URL, then debug until fixed.
+
+    Called with _cache_lock held.
+    """
+    if not bad:
+        _bad_fields.pop(url, None)
+        return
+    _LOGGER.log(
+        logging.DEBUG if _mark(_bad_fields, url) else logging.WARNING,
+        "Update manifest %s has ota fields that are not text: %s",
+        url_for_log(url),
+        ", ".join(sorted(bad)),
     )
 
 
@@ -440,17 +454,26 @@ async def _fetch(url: str) -> _CachedManifest | None:
         return entry
 
 
+def _mark(record: OrderedDict[str, None], url: str) -> bool:
+    """Add url to a warn-once record, oldest dropped past _CACHE_SIZE; return if it was in it.
+
+    Called with _cache_lock held.
+    """
+    repeated = url in record
+    record[url] = None
+    record.move_to_end(url)
+    if len(record) > _CACHE_SIZE:
+        record.popitem(last=False)
+    return repeated
+
+
 def _log_failure(url: str, msg: str, *args: Any, traceback: bool = False) -> None:
     """Log a failed check of url as a warning, or at debug while it keeps failing.
 
     With traceback, the first one carries the current exception's traceback.
     """
     with _cache_lock:
-        repeated = url in _failing
-        _failing[url] = None
-        _failing.move_to_end(url)
-        if len(_failing) > _CACHE_SIZE:
-            _failing.popitem(last=False)
+        repeated = _mark(_failing, url)
     _LOGGER.log(
         logging.DEBUG if repeated else logging.WARNING,
         msg,

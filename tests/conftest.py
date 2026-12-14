@@ -17,7 +17,12 @@ from aioesphomeapi.client import APIClient, ConnectionParams
 from aioesphomeapi.connection import APIConnection, _import_noise_frame_helper
 from aioesphomeapi.host_resolver import AddrInfo, IPv4Sockaddr
 from aioesphomeapi.singleton import _SINGLETON_CACHE
-from aioesphomeapi.update_manifest import _failing, _in_flight, _manifest_cache
+from aioesphomeapi.update_manifest import (
+    _bad_fields,
+    _failing,
+    _in_flight,
+    _manifest_cache,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Generator
@@ -281,11 +286,13 @@ def _clear_singleton_cache() -> Generator[None]:
     _SINGLETON_CACHE.clear()
     _manifest_cache.clear()
     _failing.clear()
+    _bad_fields.clear()
     _in_flight.clear()
     yield
     _SINGLETON_CACHE.clear()
     _manifest_cache.clear()
     _failing.clear()
+    _bad_fields.clear()
     _in_flight.clear()
 
 
