@@ -101,10 +101,13 @@ from aioesphomeapi.api_pb2 import (
     SubscribeLogsResponse,
     SubscribeSerialProxyIdentityRequest,
     SubscribeStatesRequest,
+    SubscribeUpdateChecksRequest,
     SubscribeVoiceAssistantRequest,
     SwitchCommandRequest,
     TextCommandRequest,
     TimeCommandRequest,
+    UpdateCheckRequest,
+    UpdateCheckResultRequest,
     UpdateCommandRequest,
     UpdateStateResponse,
     UsbDeviceDescriptor as UsbDeviceDescriptorPb,
@@ -682,6 +685,77 @@ async def test_subscribe_states_fills_release_notes(auth_client: APIClient) -> N
         chip_family="ESP32-S3",
         release_summary="for s3",
     )
+
+
+UPDATE_CHECK_MANIFEST = {
+    "name": "Device",
+    "version": "2.0.0",
+    "builds": [{"chipFamily": "ESP32", "ota": {"path": "fw.bin", "md5": "aa"}}],
+}
+
+
+@pytest.mark.parametrize(
+    ("version", "aiohttp_spec", "subscribed"),
+    [
+        (APIVersion(1, 22), object(), True),
+        (APIVersion(1, 21), object(), False),
+        # Without aiohttp every check would fail, and the device would never check itself
+        (APIVersion(1, 22), None, False),
+    ],
+)
+async def test_subscribe_update_checks_version(
+    auth_client: APIClient, version: APIVersion, aiohttp_spec: Any, subscribed: bool
+) -> None:
+    patch_api_version(auth_client, version)
+    send = patch_send(auth_client)
+    with patch("importlib.util.find_spec", return_value=aiohttp_spec):
+        assert auth_client.subscribe_update_checks() is subscribed
+    if subscribed:
+        send.assert_called_once_with(SubscribeUpdateChecksRequest())
+    else:
+        send.assert_not_called()
+
+
+@pytest.mark.parametrize("connected", [True, False])
+async def test_update_check_request_answered(
+    auth_client: APIClient, connected: bool
+) -> None:
+    patch_api_version(auth_client, APIVersion(1, 22))
+    connection = auth_client._connection
+    send = patch_send(auth_client)
+    gate = asyncio.Event()
+
+    async def download(url: str, *_: str | None) -> Any:
+        await gate.wait()
+        return UPDATE_CHECK_MANIFEST, None, None
+
+    with patch.object(update_manifest_module, "_download_manifest", download):
+        assert auth_client.subscribe_update_checks()
+        send.reset_mock()
+        connection.process_packet(
+            166,
+            UpdateCheckRequest(
+                key=1, manifest_url=URL_MANIFEST, chip_family="ESP32", device_id=2
+            ).SerializeToString(),
+        )
+        # The download does not hold up the connection
+        send.assert_not_called()
+        connection.is_connected = connected
+        gate.set()
+        await asyncio.gather(*auth_client._background_tasks)
+    if connected:
+        send.assert_called_once_with(
+            UpdateCheckResultRequest(
+                key=1,
+                device_id=2,
+                latest_version="2.0.0",
+                title="Device",
+                firmware_url="fw.bin",
+                md5="aa",
+            )
+        )
+    else:
+        send.assert_not_called()
 
 
 async def test_subscribe_states_camera(auth_client: APIClient) -> None:

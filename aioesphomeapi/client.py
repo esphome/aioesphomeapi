@@ -98,11 +98,13 @@ from .api_pb2 import (  # type: ignore[attr-defined]
     SubscribeLogsResponse,
     SubscribeSerialProxyIdentityRequest,
     SubscribeStatesRequest,
+    SubscribeUpdateChecksRequest,
     SubscribeVoiceAssistantRequest,
     SwitchCommandRequest,
     TextCommandRequest,
     TimeCommandRequest,
     UnsubscribeBluetoothLEAdvertisementsRequest,
+    UpdateCheckRequest,
     UpdateCommandRequest,
     ValveCommandRequest,
     VoiceAssistantAnnounceFinished,
@@ -224,6 +226,7 @@ from .model_conversions import (
     SUBSCRIBE_STATES_RESPONSE_TYPES,
 )
 from .object_id import fill_missing_object_ids
+from .update_manifest import answer_update_check
 from .util import create_eager_task
 
 if TYPE_CHECKING:
@@ -327,6 +330,8 @@ MIN_VERSION_OBJECT_ID_OPTIONAL = APIVersion(1, 14)
 MIN_VERSION_PROXY_ACK = APIVersion(1, 16)
 # API version 1.18+ replies to each IR/RF transmit once the frame has left the device
 MIN_VERSION_IR_RF_TRANSMIT_COMPLETE = APIVersion(1, 18)
+# API version 1.22+ lets the client check update manifests for the device
+MIN_VERSION_UPDATE_CHECKS = APIVersion(1, 22)
 
 WIZARD_INPUT_ENTITY_ID_MAX_LENGTH = 255
 WIZARD_INPUT_VALUE_MAX_LENGTH = 4095
@@ -2315,6 +2320,40 @@ class APIClient(APIClientBase):
         self._get_connection().send_message(
             UpdateCommandRequest(key=key, command=command, device_id=device_id)
         )
+
+    def subscribe_update_checks(self) -> bool:
+        """Check the update manifests for the device, which then skips downloading them.
+
+        Each check is answered in the background. Returns False, sending nothing, when the
+        device is older than API 1.22 or aiohttp is not installed.
+        """
+        from importlib.util import find_spec  # noqa: PLC0415
+
+        connection = self._get_connection()
+        api_version = connection.api_version
+        if TYPE_CHECKING:
+            assert api_version is not None
+        if api_version < MIN_VERSION_UPDATE_CHECKS or not find_spec("aiohttp"):
+            return False
+        connection.add_message_callback(
+            partial(self._on_update_check_request, connection),
+            (UpdateCheckRequest,),
+        )
+        connection.send_message(SubscribeUpdateChecksRequest())
+        return True
+
+    def _on_update_check_request(
+        self, connection: APIConnection, msg: UpdateCheckRequest
+    ) -> None:
+        self._create_background_task(self._answer_update_check(connection, msg))
+
+    async def _answer_update_check(
+        self, connection: APIConnection, msg: UpdateCheckRequest
+    ) -> None:
+        reply = await answer_update_check(msg)
+        # The device asks again on the next connection
+        if connection.is_connected:
+            connection.send_message(reply)
 
     async def execute_service(
         self,

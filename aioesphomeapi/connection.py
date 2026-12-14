@@ -269,8 +269,9 @@ def _make_hello_request(
     return HelloRequest(
         client_info=client_info,
         api_version_major=1,
-        # 1.21 tells the device the client reads release notes from the manifest, which needs aiohttp
-        api_version_minor=21 if find_spec("aiohttp") else 20,
+        # 1.21 tells the device the client reads release notes from the manifest, and 1.22 that it can
+        # check the manifest for the device; both need aiohttp
+        api_version_minor=22 if find_spec("aiohttp") else 20,
         outgoing_connection_target=outgoing_connection_target,
     )
 

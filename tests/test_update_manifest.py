@@ -1,4 +1,4 @@
-"""Release notes read from the update manifest when the device sends only its URL."""
+"""Release notes and update checks read from the device's update manifest."""
 
 from __future__ import annotations
 
@@ -12,8 +12,14 @@ from aiohttp.test_utils import TestServer
 import pytest
 
 from aioesphomeapi import update_manifest
+from aioesphomeapi.api_pb2 import UpdateCheckRequest, UpdateCheckResultRequest  # type: ignore[attr-defined]
 from aioesphomeapi.model import UpdateState
-from aioesphomeapi.update_manifest import resolve_release_notes, summaries_from_manifest
+from aioesphomeapi.update_manifest import (
+    answer_update_check,
+    builds_from_manifest,
+    ota_field,
+    resolve_release_notes,
+)
 
 URL = "https://example.invalid/manifest.json"
 MANIFEST = {
@@ -65,8 +71,12 @@ async def _settle() -> None:
         ),
     ],
 )
-def test_summaries_from_manifest(manifest: Any, summaries: dict[str, str]) -> None:
-    assert summaries_from_manifest(manifest) == summaries
+def test_summaries_of_the_builds(manifest: Any, summaries: dict[str, str]) -> None:
+    assert {
+        chip: summary
+        for chip, build in builds_from_manifest(manifest).items()
+        if (summary := ota_field(build, "summary"))
+    } == summaries
 
 
 @pytest.mark.parametrize(
@@ -278,8 +288,8 @@ async def test_cached_notes_are_rechecked_after_the_interval(
         )
         await _settle()
     download.assert_awaited_with(URL, '"v1"', None)
-    summaries = update_manifest._manifest_cache[(URL, "2.0.0")].summaries
-    assert summaries.get("ESP32-S3") == notes
+    cached = update_manifest._manifest_cache[(URL, "2.0.0")]
+    assert (cached.summary("ESP32-S3") or None) == notes
     assert [call.args[0] for call in on_state.call_args_list] == sent
 
 
@@ -290,7 +300,8 @@ async def test_manifest_for_another_release_is_not_cached() -> None:
         resolve_release_notes(on_state, {}, _state())
         await _settle()
     on_state.assert_not_called()
-    assert not update_manifest._manifest_cache
+    # Kept only as the release the URL offers now
+    assert list(update_manifest._manifest_cache) == [(URL, "3.0.0")]
 
 
 async def test_one_delivery_per_entity_while_downloading() -> None:
@@ -383,3 +394,144 @@ async def test_notes_kept_while_installing(installing: UpdateState, notes: str) 
         await _settle()
         state = resolve_release_notes(MagicMock(), update_states, installing)
     assert state.release_summary == notes
+
+
+CHECK_MANIFEST = {
+    "name": "Device",
+    "version": "2.0.0",
+    "builds": [
+        {
+            "chipFamily": "ESP32",
+            "ota": {"path": "https://example.invalid/a.bin", "md5": "aa"},
+        },
+        {
+            "chipFamily": "ESP32-S3",
+            "ota": {
+                "path": "b.bin",
+                "md5": "bb",
+                "release_url": "https://example.invalid/notes",
+                "summary": "for s3",
+            },
+        },
+        # The device installs the first build of its chip family
+        {"chipFamily": "ESP32-S3", "ota": {"path": "c.bin", "md5": "cc"}},
+    ],
+}
+
+
+def _check(**kwargs: Any) -> UpdateCheckRequest:
+    values: dict[str, Any] = {
+        "key": 5,
+        "manifest_url": URL,
+        "chip_family": "ESP32-S3",
+        "device_id": 7,
+    }
+    values.update(kwargs)
+    return UpdateCheckRequest(**values)
+
+
+async def test_update_check_answered_from_the_manifest() -> None:
+    download = AsyncMock(return_value=(CHECK_MANIFEST, None, None))
+    with patch.object(update_manifest, "_download_manifest", download):
+        reply = await answer_update_check(_check())
+    assert reply == UpdateCheckResultRequest(
+        key=5,
+        device_id=7,
+        latest_version="2.0.0",
+        title="Device",
+        firmware_url="b.bin",  # relative, as written; the device resolves it
+        md5="bb",
+        release_url="https://example.invalid/notes",
+        release_summary="for s3",
+    )
+
+
+@pytest.mark.parametrize(
+    ("request_", "manifest"),
+    [
+        (_check(chip_family="ESP8266"), CHECK_MANIFEST),
+        (_check(manifest_url="file:///etc/passwd"), CHECK_MANIFEST),
+        # Fields the device requires
+        (_check(), {k: v for k, v in CHECK_MANIFEST.items() if k != "name"}),
+        (
+            _check(),
+            {**CHECK_MANIFEST, "builds": [{"chipFamily": "ESP32-S3", "ota": {}}]},
+        ),
+        (_check(), {"version": "2.0.0"}),
+        (_check(), []),
+        (_check(), OSError("offline")),
+        (_check(), json.JSONDecodeError("bad", "", 0)),
+        (_check(), ImportError()),
+    ],
+)
+async def test_update_check_without_an_answer(
+    request_: UpdateCheckRequest, manifest: Any
+) -> None:
+    if isinstance(manifest, Exception):
+        download = AsyncMock(side_effect=manifest)
+    else:
+        download = AsyncMock(return_value=(manifest, None, None))
+    with patch.object(update_manifest, "_download_manifest", download):
+        reply = await answer_update_check(request_)
+    assert reply == UpdateCheckResultRequest(key=5, device_id=7)
+
+
+async def test_update_checks_share_one_download() -> None:
+    gate = asyncio.Event()
+    calls = 0
+
+    async def download(url: str, *_: str | None) -> Any:
+        nonlocal calls
+        calls += 1
+        await gate.wait()
+        return CHECK_MANIFEST, None, None
+
+    with patch.object(update_manifest, "_download_manifest", download):
+        tasks = [
+            asyncio.create_task(answer_update_check(_check(key=key, chip_family=chip)))
+            for key, chip in ((1, "ESP32-S3"), (2, "ESP32"))
+        ]
+        await asyncio.sleep(0)
+        gate.set()
+        first, second = await asyncio.gather(*tasks)
+        # Later checks of the URL come from the cache, as do the release notes
+        third = await answer_update_check(_check(key=3))
+        state = resolve_release_notes(MagicMock(), {}, _state())
+    assert calls == 1
+    assert (first.firmware_url, second.firmware_url) == (
+        "b.bin",
+        "https://example.invalid/a.bin",
+    )
+    assert third.latest_version == "2.0.0"
+    assert state.release_summary == "for s3"
+
+
+async def test_update_check_rechecks_after_the_interval() -> None:
+    newer = {**CHECK_MANIFEST, "version": "3.0.0"}
+    download = AsyncMock(
+        side_effect=[(CHECK_MANIFEST, '"v1"', None), (newer, None, None)]
+    )
+    with patch.object(update_manifest, "_download_manifest", download):
+        assert (await answer_update_check(_check())).latest_version == "2.0.0"
+        update_manifest._manifest_cache[
+            (URL, "2.0.0")
+        ].checked -= update_manifest.REVALIDATE_INTERVAL
+        assert (await answer_update_check(_check())).latest_version == "3.0.0"
+    download.assert_awaited_with(URL, '"v1"', None)
+
+
+async def test_cancelled_update_check_keeps_the_shared_download() -> None:
+    gate = asyncio.Event()
+
+    async def download(url: str, *_: str | None) -> Any:
+        await gate.wait()
+        return CHECK_MANIFEST, None, None
+
+    with patch.object(update_manifest, "_download_manifest", download):
+        cancelled = asyncio.create_task(answer_update_check(_check(key=1)))
+        waiting = asyncio.create_task(answer_update_check(_check(key=2)))
+        await asyncio.sleep(0)
+        cancelled.cancel()
+        gate.set()
+        reply = await waiting
+    assert reply.latest_version == "2.0.0"

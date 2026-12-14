@@ -143,6 +143,7 @@ from .api_pb2 import (  # type: ignore[attr-defined]
     SubscribeLogsResponse,
     SubscribeSerialProxyIdentityRequest,
     SubscribeStatesRequest,
+    SubscribeUpdateChecksRequest,
     SubscribeVoiceAssistantRequest,
     SwitchCommandRequest,
     SwitchStateResponse,
@@ -152,6 +153,8 @@ from .api_pb2 import (  # type: ignore[attr-defined]
     TimeCommandRequest,
     TimeStateResponse,
     UnsubscribeBluetoothLEAdvertisementsRequest,
+    UpdateCheckRequest,
+    UpdateCheckResultRequest,
     UpdateCommandRequest,
     UpdateStateResponse,
     ValveCommandRequest,
@@ -597,6 +600,9 @@ MESSAGE_TYPE_TO_PROTO = {
     162: GetYamlResponse,
     163: CrashReportRequest,
     164: CrashReportResponse,
+    165: SubscribeUpdateChecksRequest,
+    166: UpdateCheckRequest,
+    167: UpdateCheckResultRequest,
 }
 
 MESSAGE_NUMBER_TO_PROTO = tuple(MESSAGE_TYPE_TO_PROTO.values())
