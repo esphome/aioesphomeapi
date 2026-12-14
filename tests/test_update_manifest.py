@@ -729,3 +729,26 @@ async def test_not_modified_but_no_longer_to_be_stored() -> None:
     assert reply is not None
     assert reply.latest_version == "2.0.0"
     assert url not in update_manifest._manifest_cache
+
+
+async def test_older_aiohttp_without_the_newer_url_errors(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # aiohttp before 3.10 has neither class
+    monkeypatch.delattr(aiohttp, "NonHttpUrlClientError")
+    monkeypatch.delattr(aiohttp, "RedirectClientError")
+    url = "https://user:secret@example.invalid/manifest.json?token=abc"
+    download = AsyncMock(
+        side_effect=[
+            aiohttp.InvalidURL(url),
+            (MANIFEST, None, None),
+            aiohttp.ClientConnectionError("Cannot connect to host example.invalid:443"),
+        ]
+    )
+    with patch.object(update_manifest, "_download_manifest", download):
+        for _ in range(3):
+            await answer_update_check(_check(manifest_url=url))
+    assert "Failed to download update manifest" in caplog.text
+    assert "InvalidURL" in caplog.text
+    assert "Cannot connect to host example.invalid:443" in caplog.text
+    assert "secret" not in caplog.text
