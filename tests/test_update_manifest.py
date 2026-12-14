@@ -391,11 +391,15 @@ async def test_unexpected_error_is_logged(caplog: pytest.LogCaptureFixture) -> N
 async def test_unchanged_first_download_is_logged(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
+    caplog.set_level("DEBUG", logger=update_manifest.__name__)
     with patch.object(
         update_manifest, "_download_manifest", AsyncMock(return_value=None)
     ):
-        assert await answer_update_check(_check()) == NO_ANSWER
-    assert "answered unchanged to a first download" in caplog.text
+        for _ in range(2):
+            assert await answer_update_check(_check()) == NO_ANSWER
+    # A warning once, then debug while it keeps answering so
+    assert _levels(caplog) == ["WARNING", "DEBUG"]
+    assert caplog.text.count("answered unchanged to a first download") == 2
 
 
 @pytest.mark.parametrize(

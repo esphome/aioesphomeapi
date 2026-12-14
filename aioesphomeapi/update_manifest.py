@@ -360,15 +360,17 @@ async def _fetch(url: str) -> _CachedManifest | None:
             traceback=True,
         )
         return None
+    if result is None and cached is None:
+        _log_failure(
+            url,
+            "Update manifest %s answered unchanged to a first download",
+            url_for_log(url),
+        )
+        return None
     with _cache_lock:  # the cache is shared by the event loops of all threads
         if result is None:  # unchanged
-            if cached is None:
-                _LOGGER.warning(
-                    "Update manifest %s answered unchanged to a first download",
-                    url_for_log(url),
-                )
             # Another download may have evicted it meanwhile
-            elif url in _manifest_cache:
+            if url in _manifest_cache:
                 _manifest_cache.move_to_end(url)
             return cached
         entry = _manifest_cache[url] = _parse_manifest(url, *result)
