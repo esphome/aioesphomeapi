@@ -416,3 +416,6 @@ def test_answers_kept_are_capped() -> None:
     checks.remember(1, 0, "2.0.0", "again")
     checks.remember(1000, 0, "2.0.0", "")
     assert checks.summary(1, 0, "2.0.0") == "again"
+    checks.forget(1, 0)
+    checks.forget(1, 0)
+    assert checks.summary(1, 0, "2.0.0") == ""

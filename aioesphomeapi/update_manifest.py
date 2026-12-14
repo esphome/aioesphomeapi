@@ -103,6 +103,10 @@ class UpdateChecks:
         if len(self._answers) > MAX_ANSWERS:
             self._answers.popitem(last=False)
 
+    def forget(self, key: int, device_id: int) -> None:
+        """Drop the answer for an entity, as the device was told the check failed."""
+        self._answers.pop((key, device_id), None)
+
     def summary(self, key: int, device_id: int, version: str) -> str:
         """Return the release notes answered for the entity's version, or ""."""
         answer = self._answers.get((key, device_id))

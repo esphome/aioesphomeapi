@@ -11,6 +11,7 @@ import socket
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, MagicMock, call, create_autospec, patch
 
+import aiohttp
 import pytest
 
 from aioesphomeapi._frame_helper.base import MAX_NAME_LEN
@@ -810,6 +811,34 @@ async def test_update_checks_at_once_are_capped(
     assert sorted(reply.key for reply in answered) == list(range(count - 1))
     assert all(reply.latest_version == "2.0.0" for reply in answered)
     assert auth_client._update_checks.pending == 0
+
+
+@pytest.mark.parametrize("over_cap", [False, True])
+async def test_empty_answer_forgets_the_notes(
+    auth_client: APIClient, over_cap: bool
+) -> None:
+    on_state = MagicMock()
+    _subscribe(auth_client, on_state)
+    download = AsyncMock(return_value=(UPDATE_CHECK_MANIFEST, None, None))
+    with patch.object(update_manifest_module, "_download_manifest", download):
+        await _answer_check(auth_client, _update_check_request())
+    if over_cap:
+        with patch.object(
+            update_manifest_module.UpdateChecks, "start", return_value=False
+        ):
+            await _answer_check(auth_client, _update_check_request())
+    else:
+        download = AsyncMock(side_effect=aiohttp.ClientConnectionError())
+        with patch.object(update_manifest_module, "_download_manifest", download):
+            await _answer_check(auth_client, _update_check_request())
+    # The device may have downloaded the manifest itself; no notes from the old answer
+    auth_client._connection.process_packet(
+        117,
+        UpdateStateResponse(
+            key=1, device_id=2, latest_version="2.0.0"
+        ).SerializeToString(),
+    )
+    assert on_state.call_args.args[0].release_summary == ""
 
 
 async def test_update_check_reply_send_error_is_logged(

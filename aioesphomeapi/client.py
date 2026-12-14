@@ -2370,7 +2370,7 @@ class APIClient(APIClientBase):
                 self.log_name,
                 url_for_log(msg.manifest_url),
             )
-            self._send_update_check_reply(connection, msg, None)
+            self._send_update_check_reply(connection, checks, msg, None)
             return
         self._create_background_task(self._answer_update_check(connection, checks, msg))
 
@@ -2390,17 +2390,20 @@ class APIClient(APIClientBase):
             )
         finally:
             checks.finish(msg.manifest_url)
-            self._send_update_check_reply(connection, msg, reply)
+            self._send_update_check_reply(connection, checks, msg, reply)
 
     def _send_update_check_reply(
         self,
         connection: APIConnection,
+        checks: UpdateChecks,
         msg: UpdateCheckRequest,
         reply: UpdateCheckResultRequest | None,
     ) -> None:
         # The device waits for an answer, so every path sends one; an empty one says
         # "could not check". It may ask before the connection finishes, after the hello.
         if reply is None:
+            # The device may now download the manifest itself; notes come from that
+            checks.forget(msg.key, msg.device_id)
             reply = UpdateCheckResultRequest(key=msg.key, device_id=msg.device_id)
         try:
             connection.send_message(reply)
