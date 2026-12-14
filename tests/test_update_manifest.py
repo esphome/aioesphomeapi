@@ -435,6 +435,11 @@ async def test_unexpected_error_is_logged(caplog: pytest.LogCaptureFixture) -> N
         (aiohttp.ClientResponseError(MagicMock(), (), status=404), "HTTP 404"),
         (json.JSONDecodeError("bad", "", 0), "bad"),
         (aiohttp.ClientConnectionError(), "ClientConnectionError"),
+        # The cause is kept, as it holds no credentials or query
+        (
+            aiohttp.ClientConnectionError("Cannot connect to host example.invalid:443"),
+            "ClientConnectionError: Cannot connect to host example.invalid:443",
+        ),
         # Both a ClientError and a ValueError, with the full URL in its message
         (
             aiohttp.InvalidURL("https://user:secret@example.invalid/x?token=abc"),

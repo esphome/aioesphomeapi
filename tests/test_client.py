@@ -881,6 +881,57 @@ async def test_older_check_finishing_last_keeps_the_newest_notes(
     assert on_state.call_args.args[0].release_summary == "new notes"
 
 
+async def test_reconnect_does_not_lift_the_download_cap() -> None:
+    client = APIClient("host", 1234, None)
+    gate = asyncio.Event()
+
+    async def download(url: str, *_: str | None) -> Any:
+        await gate.wait()
+        return UPDATE_CHECK_MANIFEST, None, None
+
+    def connect() -> MagicMock:
+        client._connection = None
+        connection = client._create_connection(None, True)
+        connection.send_message = send = MagicMock()
+        return send
+
+    with (
+        patch("aioesphomeapi.client.APIConnection", PatchableAPIConnection),
+        patch.object(update_manifest_module, "_download_manifest", download),
+        patch.object(update_manifest_module, "MAX_DOWNLOADS", 2),
+    ):
+        first = connect()
+        for key in range(2):
+            client._connection.process_packet(
+                165,
+                _update_check_request(
+                    key=key, manifest_url=f"{URL_MANIFEST}?{key}"
+                ).SerializeToString(),
+            )
+        # Reconnected while those downloads still run: a fresh URL is over the cap and
+        # answered empty at once
+        second = connect()
+        client._connection.process_packet(
+            165,
+            _update_check_request(
+                manifest_url=f"{URL_MANIFEST}?new"
+            ).SerializeToString(),
+        )
+        await asyncio.sleep(0)
+        second.assert_called_once_with(
+            UpdateCheckResultRequest(key=1, device_id=2, request_id=3)
+        )
+        gate.set()
+        await asyncio.gather(*client._background_tasks)
+        # The slots come back once the downloads really end
+        second.reset_mock()
+        await _answer_check(
+            client, _update_check_request(manifest_url=f"{URL_MANIFEST}?new")
+        )
+    assert first.call_count == 2
+    assert second.call_args.args[0].latest_version == "2.0.0"
+
+
 async def test_refused_update_checks_warn_once(
     auth_client: APIClient, caplog: pytest.LogCaptureFixture
 ) -> None:

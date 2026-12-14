@@ -33,6 +33,9 @@ _MAX_LOG_LEN = 200
 # and checks at once (checks of one URL share its download), then the answers kept for notes
 MAX_PENDING_URLS = 4
 MAX_PENDING_CHECKS = 32
+# Downloads running at once in the process, counted until each really ends, so connections
+# that come and go cannot pile them up
+MAX_DOWNLOADS = 32
 MAX_ANSWERS = 64
 _MAX_WARNED = 16
 
@@ -199,8 +202,15 @@ async def answer_update_check(
             url, "Update manifest URL %s is not http or https", url_for_log(url)
         )
         return None, ""
+    if (download := _start_fetch(url)) is None:
+        _log_failure(
+            url,
+            "Too many update manifest downloads at once; %s not checked",
+            url_for_log(url),
+        )
+        return None, ""
     # Shielded: the download is shared with other checks of the same URL
-    if (manifest := await asyncio.shield(_start_fetch(url))) is None:
+    if (manifest := await asyncio.shield(download)) is None:
         return None, ""
     if not manifest.version:
         _log_failure(
@@ -412,11 +422,12 @@ async def _fetch(url: str) -> _CachedManifest | None:
         return None
     # Before ValueError: aiohttp.InvalidURL is both, and its message holds the full URL
     except (aiohttp.ClientError, TimeoutError, OSError) as err:
+        # The cause (DNS, refused, TLS) is in the message; only InvalidURL holds the full URL
+        reason = type(err).__name__
+        if not isinstance(err, aiohttp.InvalidURL) and (text := str(err)):
+            reason = f"{reason}: {safe_label_str(text, _MAX_LOG_LEN)}"
         _log_failure(
-            url,
-            "Failed to download update manifest %s: %s",
-            url_for_log(url),
-            type(err).__name__,
+            url, "Failed to download update manifest %s: %s", url_for_log(url), reason
         )
         return None
     except ValueError as err:  # too large, compressed, or not JSON
@@ -489,11 +500,13 @@ def _drop_in_flight(
     _in_flight.pop(key, None)
 
 
-def _start_fetch(url: str) -> asyncio.Task[_CachedManifest | None]:
-    """Return the download of url in flight on this loop, starting one if there is none."""
+def _start_fetch(url: str) -> asyncio.Task[_CachedManifest | None] | None:
+    """Return the download of url in flight on this loop, or start one; None over the cap."""
     key = (asyncio.get_running_loop(), url)
     if (task := _in_flight.get(key)) is not None:
         return task
+    if len(_in_flight) >= MAX_DOWNLOADS:
+        return None
     task = create_eager_task(_fetch(url))
     if not task.done():
         _in_flight[key] = task
