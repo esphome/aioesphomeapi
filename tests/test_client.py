@@ -843,6 +843,21 @@ async def test_empty_answer_forgets_the_notes(
     assert on_state.call_args.args[0].release_summary == ""
 
 
+async def test_refused_update_checks_warn_once(
+    auth_client: APIClient, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level("DEBUG", logger="aioesphomeapi.client")
+    send = _subscribe(auth_client, MagicMock())
+    with patch.object(update_manifest_module.UpdateChecks, "start", return_value=False):
+        for _ in range(2):
+            await _answer_check(auth_client, _update_check_request())
+    assert send.call_count == 2
+    # A warning the first time on this connection, then debug
+    assert [
+        r.levelname for r in caplog.records if "Too many update checks" in r.message
+    ] == ["WARNING", "DEBUG"]
+
+
 async def test_update_check_reply_sent_before_cleanup(auth_client: APIClient) -> None:
     send = _subscribe(auth_client, MagicMock())
     with (

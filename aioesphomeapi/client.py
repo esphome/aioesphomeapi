@@ -2365,7 +2365,9 @@ class APIClient(APIClientBase):
         self, connection: APIConnection, checks: UpdateChecks, msg: UpdateCheckRequest
     ) -> None:
         if not checks.start(msg.manifest_url):
-            _LOGGER.debug(
+            # The device downloads the manifest itself; a warning once per connection
+            _LOGGER.log(
+                logging.WARNING if checks.first_refusal() else logging.DEBUG,
                 "%s: Too many update checks at once; %s not checked",
                 self.log_name,
                 url_for_log(msg.manifest_url),

@@ -68,13 +68,14 @@ _in_flight: dict[
 class UpdateChecks:
     """The update checks of one connection: the ones running, and their answers."""
 
-    __slots__ = ("_answers", "_pending", "_pending_count")
+    __slots__ = ("_answers", "_capped", "_pending", "_pending_count")
 
     def __init__(self) -> None:
         # (key, device_id) -> (latest_version, release_summary), oldest first
         self._answers: OrderedDict[tuple[int, int], tuple[str, str]] = OrderedDict()
         self._pending: dict[str, int] = {}  # manifest URL -> checks running
         self._pending_count = 0
+        self._capped = False
 
     def start(self, url: str) -> bool:
         """Count a check of url as running, or return False when over a cap."""
@@ -85,6 +86,12 @@ class UpdateChecks:
         self._pending[url] = self._pending.get(url, 0) + 1
         self._pending_count += 1
         return True
+
+    def first_refusal(self) -> bool:
+        """Return True the first time a check over a cap is refused on this connection."""
+        first = not self._capped
+        self._capped = True
+        return first
 
     def finish(self, url: str) -> None:
         """Count a check of url as done."""
