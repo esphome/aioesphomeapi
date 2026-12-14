@@ -693,3 +693,27 @@ async def test_too_large_for_the_device_warns_once(
     # A warning once per download of the manifest, then debug
     assert _levels(caplog) == ["WARNING", "DEBUG"]
     assert caplog.text.count(text) == 2
+
+
+async def test_not_modified_but_no_longer_to_be_stored() -> None:
+    body = json.dumps(MANIFEST).encode()
+    no_store = False
+
+    async def handler(request: web.Request) -> web.Response:
+        headers = {"Cache-Control": "no-store"} if no_store else {"ETag": '"v1"'}
+        if request.headers.get("If-None-Match") == '"v1"':
+            return web.Response(status=304, headers=headers)
+        return web.Response(body=body, headers=headers)
+
+    app = web.Application()
+    app.router.add_get("/manifest.json", handler)
+    async with TestServer(app) as server:
+        url = str(server.make_url("/manifest.json"))
+        assert (await answer_update_check(_check(manifest_url=url)))[0] is not None
+        assert url in update_manifest._manifest_cache
+        # The server now says not to store it: asked again in full, and the copy dropped
+        no_store = True
+        reply, _ = await answer_update_check(_check(manifest_url=url))
+    assert reply is not None
+    assert reply.latest_version == "2.0.0"
+    assert url not in update_manifest._manifest_cache

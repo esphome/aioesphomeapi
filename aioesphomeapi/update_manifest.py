@@ -268,15 +268,15 @@ async def _download_manifest(
         aiohttp.ClientSession(timeout=timeout, auto_decompress=False) as session,
         session.get(url, headers=headers) as resp,
     ):
+        # A redirect may lead elsewhere next time, where the same validators could match
+        # another resource, so a redirected manifest is not revalidated, nor is one the
+        # server says not to store
+        keep = not resp.history and (
+            "no-store" not in resp.headers.get("Cache-Control", "").lower()
+        )
         if resp.status != 304:
             body = await _read_body(resp)
-            # A redirect may lead elsewhere next time, where the same validators could
-            # match another resource, so a redirected manifest is downloaded in full, as
-            # is one the server says not to store
-            if (
-                resp.history
-                or "no-store" in resp.headers.get("Cache-Control", "").lower()
-            ):
+            if not keep:
                 return json.loads(body), None, None
             return (
                 json.loads(body),
@@ -287,9 +287,9 @@ async def _download_manifest(
             # Nothing to validate: reusing a cached copy could be stale
             msg = "not modified answer to a request without validators"
             raise ValueError(msg)
-        if not resp.history:
+        if keep:
             return None
-    # The validators were for the URL itself, not where it now redirects
+    # Asked again in full, so the cached copy is replaced, or dropped when not to be kept
     return await _download_manifest(url, None, None)
 
 
