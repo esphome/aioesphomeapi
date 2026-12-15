@@ -2686,7 +2686,7 @@ message HumidifierStateResponse {
   option (ifdef) = "USE_HUMIDIFIER";
   option (no_delay) = true;
   fixed32 key = 1 [(force) = true];
-  bool on = 2;
+  bool state = 2;
   float current_humidity = 3;
   float target_humidity = 4;
   string mode = 5;
@@ -2701,8 +2701,8 @@ message HumidifierCommandRequest {
   option (ifdef) = "USE_HUMIDIFIER";
   option (no_delay) = true;
   fixed32 key = 1 [(force) = true];
-  bool has_on = 2;
-  bool on = 3;
+  bool has_state = 2;
+  bool state = 3;
   bool has_target_humidity = 4;
   float target_humidity = 5;
   bool has_mode = 6;

@@ -1329,7 +1329,7 @@ class HumidifierInfo(EntityInfo):
 
 @_frozen_dataclass_decorator
 class HumidifierState(EntityState):
-    on: bool = False
+    state: bool = False
     current_humidity: float = converter_field(
         default=0.0, converter=fix_float_single_double_conversion
     )

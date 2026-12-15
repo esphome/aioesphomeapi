@@ -2229,8 +2229,8 @@ class APIClient(APIClientBase):
     ) -> None:
         req = HumidifierCommandRequest(key=key, device_id=device_id)
         if on is not None:
-            req.has_on = True
-            req.on = on
+            req.has_state = True
+            req.state = on
         if target_humidity is not None:
             req.has_target_humidity = True
             req.target_humidity = target_humidity

@@ -203,7 +203,7 @@ def test_humidifier_basic() -> None:
     info = HumidifierInfo(name="Humidifier", key=1)
     state = HumidifierState(
         key=1,
-        on=True,
+        state=True,
         current_humidity=45.4,
         target_humidity=50,
         mode="auto",
@@ -227,7 +227,7 @@ def test_humidifier_unknown_humidity_is_omitted() -> None:
     info = HumidifierInfo(name="Humidifier", key=1)
     state = HumidifierState(
         key=1,
-        on=False,
+        state=False,
         current_humidity=float("nan"),
         target_humidity=float("nan"),
     )

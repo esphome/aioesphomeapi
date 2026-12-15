@@ -30,8 +30,8 @@ async def test_humidifier_command_sends_partial_updates(auth_client) -> None:
         HumidifierCommandRequest(
             key=12,
             device_id=3,
-            has_on=True,
-            on=False,
+            has_state=True,
+            state=False,
             has_target_humidity=True,
             target_humidity=0.0,
             has_mode=True,
@@ -41,7 +41,9 @@ async def test_humidifier_command_sends_partial_updates(auth_client) -> None:
 
     send.reset_mock()
     auth_client.humidifier_command(12, on=True)
-    send.assert_called_once_with(HumidifierCommandRequest(key=12, has_on=True, on=True))
+    send.assert_called_once_with(
+        HumidifierCommandRequest(key=12, has_state=True, state=True)
+    )
 
 
 def test_humidifier_info_conversion_preserves_modes_and_range() -> None:
@@ -78,6 +80,7 @@ def test_humidifier_state_conversion_preserves_unknown_values() -> None:
         )
     )
     assert isinstance(state, HumidifierState)
+    assert state.state is False
     assert math.isnan(state.current_humidity)
     assert math.isnan(state.target_humidity)
     assert state.mode == ""

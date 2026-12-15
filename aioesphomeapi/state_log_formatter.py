@@ -319,7 +319,7 @@ def _format_humidifier(state: HumidifierState, info: EntityInfo | None) -> str |
     if state.missing_state:
         return None
     tag = "humidifier"
-    parts = [f"[S][{tag}]: '{_name(info)}' >> {_on_off(state.on)}"]
+    parts = [f"[S][{tag}]: '{_name(info)}' >> {_on_off(state.state)}"]
     if not isnan(state.current_humidity):
         parts.append(_detail(tag, "Current Humidity", f"{state.current_humidity:.0f}%"))
     if not isnan(state.target_humidity):
