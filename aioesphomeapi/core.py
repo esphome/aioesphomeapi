@@ -55,6 +55,7 @@ from .api_pb2 import (  # type: ignore[attr-defined]
     DeviceCapabilitiesResponse,
     DeviceInfoRequest,
     DeviceInfoResponse,
+    DeviceStateResponse,
     DeviceWizardRequest,
     DeviceWizardResponse,
     DisconnectRequest,
@@ -597,6 +598,7 @@ MESSAGE_TYPE_TO_PROTO = {
     162: GetYamlResponse,
     163: CrashReportRequest,
     164: CrashReportResponse,
+    165: DeviceStateResponse,
 }
 
 MESSAGE_NUMBER_TO_PROTO = tuple(MESSAGE_TYPE_TO_PROTO.values())
