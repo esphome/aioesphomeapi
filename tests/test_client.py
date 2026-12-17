@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import copy
 from datetime import timedelta
 from functools import partial
 import itertools
@@ -11,6 +12,7 @@ import socket
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, MagicMock, call, create_autospec, patch
 
+import aiohttp
 import pytest
 
 from aioesphomeapi._frame_helper.base import MAX_NAME_LEN
@@ -63,6 +65,7 @@ from aioesphomeapi.api_pb2 import (
     ExecuteServiceResponse as ExecuteServiceResponsePb,
     FanCommandRequest,
     GetYamlResponse,
+    HelloResponse,
     HomeassistantActionRequest,
     HomeassistantActionResponse,
     HomeAssistantStateResponse,
@@ -105,7 +108,10 @@ from aioesphomeapi.api_pb2 import (
     SwitchCommandRequest,
     TextCommandRequest,
     TimeCommandRequest,
+    UpdateCheckRequest,
+    UpdateCheckResultRequest,
     UpdateCommandRequest,
+    UpdateStateResponse,
     UsbDeviceDescriptor as UsbDeviceDescriptorPb,
     ValveCommandRequest,
     VoiceAssistantAnnounceFinished,
@@ -146,6 +152,7 @@ from aioesphomeapi.core import (
     BluetoothGATTAPIError,
     ConnectionNotEstablishedAPIError,
     PingFailedAPIError,
+    SocketClosedAPIError,
     TimeoutAPIError,
     UnhandledAPIConnectionError,
 )
@@ -162,6 +169,7 @@ from aioesphomeapi.model import (
     BluetoothScannerMode as BluetoothScannerModeModel,
     BluetoothScannerStateResponse as BluetoothScannerStateResponseModel,
     CameraState,
+    ClientFeature,
     ClimateFanMode,
     ClimateMode,
     ClimatePreset,
@@ -231,6 +239,7 @@ from aioesphomeapi.model import (
     _zstd_module,
 )
 from aioesphomeapi.reconnect_logic import ReconnectLogic, ReconnectLogicState
+import aioesphomeapi.update_manifest as update_manifest_module
 
 from .common import (
     Estr,
@@ -632,6 +641,411 @@ async def test_subscribe_states(auth_client: APIClient) -> None:
 
     await send(BinarySensorStateResponse())
     on_state.assert_called_once_with(BinarySensorState())
+
+
+URL_MANIFEST = "https://example.invalid/manifest.json"
+UPDATE_CHECK_MANIFEST = {
+    "name": "Device",
+    "version": "2.0.0",
+    "builds": [
+        {
+            "chipFamily": "ESP32",
+            "ota": {"path": "fw.bin", "md5": "aa", "summary": "notes"},
+        }
+    ],
+}
+
+
+def _update_check_request(**kwargs: Any) -> UpdateCheckRequest:
+    values: dict[str, Any] = {
+        "key": 1,
+        "manifest_url": URL_MANIFEST,
+        "chip_family": "ESP32",
+        "device_id": 2,
+        "request_id": 3,
+    }
+    values.update(kwargs)
+    return UpdateCheckRequest(**values)
+
+
+def _subscribe(
+    auth_client: APIClient, on_state: Callable[..., None], combined: bool = False
+) -> MagicMock:
+    """Answer checks and subscribe to states with sending patched out; return send_message."""
+    send = patch_send(auth_client)
+    auth_client._connection.send_messages = MagicMock()
+    auth_client._answer_update_checks_on(auth_client._connection)
+    if combined:
+        auth_client.subscribe_home_assistant_states_and_services(
+            on_state, MagicMock(), MagicMock()
+        )
+    else:
+        auth_client.subscribe_states(on_state)
+    return send
+
+
+async def _answer_check(auth_client: APIClient, request: UpdateCheckRequest) -> None:
+    auth_client._connection.process_packet(165, request.SerializeToString())
+    await asyncio.gather(*auth_client._background_tasks)
+
+
+@pytest.mark.parametrize("has_aiohttp", [True, False])
+async def test_update_checks_answered_before_the_hello(
+    resolve_host: AsyncMock,
+    aiohappyeyeballs_start_connection: MagicMock,
+    has_aiohttp: bool,
+) -> None:
+    loop = asyncio.get_running_loop()
+    transport = MagicMock()
+    connected = asyncio.Event()
+    client = APIClient(address="mydevice.local", port=6052, password=None)
+    client._params.client_features = ClientFeature.UPDATE_CHECKS if has_aiohttp else 0
+    reply = UpdateCheckResultRequest(key=1, device_id=2, latest_version="2.0.0")
+    answer = AsyncMock(return_value=(reply, ""))
+    with (
+        patch.object(
+            loop,
+            "create_connection",
+            side_effect=partial(_create_mock_transport_protocol, transport, connected),
+        ),
+        patch("aioesphomeapi.client.APIConnection", PatchableAPIConnection),
+        patch("aioesphomeapi.client.answer_update_check", answer),
+    ):
+        connect_task = asyncio.create_task(connect_client(client, login=False))
+        await connected.wait()
+        # The device asks right after its HelloResponse, before the connection finishes
+        client._connection._frame_helper.data_received(
+            generate_plaintext_packet(
+                HelloResponse(api_version_major=1, api_version_minor=21, name="fake")
+            )
+            + generate_plaintext_packet(_update_check_request())
+        )
+        await asyncio.gather(*client._background_tasks)
+        await connect_task
+    written = b"".join(
+        part for call in transport.writelines.call_args_list for part in call.args[0]
+    )
+    # Without aiohttp the hello does not offer, so the device does not ask
+    assert (reply.SerializeToString() in written) is has_aiohttp
+    assert answer.await_count == int(has_aiohttp)
+    await client.disconnect(force=True)
+
+
+@pytest.mark.parametrize(
+    ("send_error", "want_summary"),
+    [
+        (None, True),
+        (None, False),
+        # Closed during the download: logged, not raised from the task
+        (ConnectionNotEstablishedAPIError("closed"), True),
+        (SocketClosedAPIError("closed"), True),
+    ],
+)
+async def test_update_check_request_answered(
+    auth_client: APIClient, send_error: Exception | None, want_summary: bool
+) -> None:
+    connection = auth_client._connection
+    gate = asyncio.Event()
+
+    async def download(url: str, *_: str | None) -> Any:
+        await gate.wait()
+        return UPDATE_CHECK_MANIFEST, None, None
+
+    with patch.object(update_manifest_module, "_download_manifest", download):
+        send = _subscribe(auth_client, MagicMock())
+        connection.process_packet(
+            165,
+            _update_check_request(want_summary=want_summary).SerializeToString(),
+        )
+        # The download does not hold up the connection
+        send.assert_not_called()
+        send.side_effect = send_error
+        gate.set()
+        await asyncio.gather(*auth_client._background_tasks)
+    send.assert_called_once_with(
+        UpdateCheckResultRequest(
+            key=1,
+            device_id=2,
+            request_id=3,
+            latest_version="2.0.0",
+            title="Device",
+            release_summary="notes" if want_summary else "",
+        )
+    )
+
+
+@pytest.mark.parametrize(
+    ("urls", "checks"),
+    [
+        # Distinct manifests: one too many
+        (update_manifest_module.MAX_PENDING_URLS + 1, None),
+        # One manifest shared by many entities: they share its download, up to the total cap
+        (1, update_manifest_module.MAX_PENDING_CHECKS + 1),
+    ],
+)
+async def test_update_checks_at_once_are_capped(
+    auth_client: APIClient, urls: int, checks: int | None
+) -> None:
+    gate = asyncio.Event()
+
+    async def download(url: str, *_: str | None) -> Any:
+        await gate.wait()
+        return UPDATE_CHECK_MANIFEST, None, None
+
+    count = checks or urls
+    with patch.object(update_manifest_module, "_download_manifest", download):
+        send = _subscribe(auth_client, MagicMock())
+        for key in range(count):
+            auth_client._connection.process_packet(
+                165,
+                _update_check_request(
+                    key=key, manifest_url=f"{URL_MANIFEST}?{key % urls}"
+                ).SerializeToString(),
+            )
+        # The one beyond the cap is answered empty at once
+        send.assert_called_once_with(
+            UpdateCheckResultRequest(key=count - 1, device_id=2, request_id=3)
+        )
+        gate.set()
+        await asyncio.gather(*auth_client._background_tasks)
+    answered = [call.args[0] for call in send.call_args_list[1:]]
+    assert sorted(reply.key for reply in answered) == list(range(count - 1))
+    assert all(reply.latest_version == "2.0.0" for reply in answered)
+    assert auth_client._update_checks.pending == 0
+
+
+@pytest.mark.parametrize("over_cap", [False, True])
+async def test_empty_answer_forgets_the_notes(
+    auth_client: APIClient, over_cap: bool
+) -> None:
+    on_state = MagicMock()
+    _subscribe(auth_client, on_state)
+    download = AsyncMock(return_value=(UPDATE_CHECK_MANIFEST, None, None))
+    with patch.object(update_manifest_module, "_download_manifest", download):
+        await _answer_check(auth_client, _update_check_request())
+    if over_cap:
+        with patch.object(
+            update_manifest_module.UpdateChecks, "start", return_value=False
+        ):
+            await _answer_check(auth_client, _update_check_request())
+    else:
+        download = AsyncMock(side_effect=aiohttp.ClientConnectionError())
+        with patch.object(update_manifest_module, "_download_manifest", download):
+            await _answer_check(auth_client, _update_check_request())
+    # The device may have downloaded the manifest itself; no notes from the old answer
+    auth_client._connection.process_packet(
+        117,
+        UpdateStateResponse(
+            key=1, device_id=2, latest_version="2.0.0"
+        ).SerializeToString(),
+    )
+    assert on_state.call_args.args[0].release_summary == ""
+
+
+@pytest.mark.parametrize("older_fails", [False, True])
+async def test_older_check_finishing_last_keeps_the_newest_notes(
+    auth_client: APIClient, older_fails: bool
+) -> None:
+    on_state = MagicMock()
+    _subscribe(auth_client, on_state)
+    gates = {"old": asyncio.Event(), "new": asyncio.Event()}
+
+    async def download(url: str, *_: str | None) -> Any:
+        which = url.rsplit("?", 1)[1]
+        await gates[which].wait()
+        if which == "old" and older_fails:
+            raise aiohttp.ClientConnectionError
+        manifest = copy.deepcopy(UPDATE_CHECK_MANIFEST)
+        manifest["builds"][0]["ota"]["summary"] = f"{which} notes"
+        return manifest, None, None
+
+    with patch.object(update_manifest_module, "_download_manifest", download):
+        # Asked again for the same entity, as after a new source URL
+        for request_id, which in ((1, "old"), (2, "new")):
+            auth_client._connection.process_packet(
+                165,
+                _update_check_request(
+                    request_id=request_id, manifest_url=f"{URL_MANIFEST}?{which}"
+                ).SerializeToString(),
+            )
+        gates["new"].set()
+        await asyncio.sleep(0)
+        gates["old"].set()
+        await asyncio.gather(*auth_client._background_tasks)
+    auth_client._connection.process_packet(
+        117,
+        UpdateStateResponse(
+            key=1, device_id=2, latest_version="2.0.0"
+        ).SerializeToString(),
+    )
+    assert on_state.call_args.args[0].release_summary == "new notes"
+
+
+async def test_reconnect_does_not_lift_the_download_cap() -> None:
+    client = APIClient("host", 1234, None)
+    gate = asyncio.Event()
+
+    async def download(url: str, *_: str | None) -> Any:
+        await gate.wait()
+        return UPDATE_CHECK_MANIFEST, None, None
+
+    def connect() -> MagicMock:
+        client._connection = None
+        connection = client._create_connection(None, True)
+        connection.send_message = send = MagicMock()
+        return send
+
+    with (
+        patch("aioesphomeapi.client.APIConnection", PatchableAPIConnection),
+        patch.object(update_manifest_module, "_download_manifest", download),
+        patch.object(update_manifest_module, "MAX_DOWNLOADS", 2),
+    ):
+        first = connect()
+        for key in range(2):
+            client._connection.process_packet(
+                165,
+                _update_check_request(
+                    key=key, manifest_url=f"{URL_MANIFEST}?{key}"
+                ).SerializeToString(),
+            )
+        # Reconnected while those downloads still run: a fresh URL is over the cap and
+        # answered empty at once
+        second = connect()
+        client._connection.process_packet(
+            165,
+            _update_check_request(
+                manifest_url=f"{URL_MANIFEST}?new"
+            ).SerializeToString(),
+        )
+        await asyncio.sleep(0)
+        second.assert_called_once_with(
+            UpdateCheckResultRequest(key=1, device_id=2, request_id=3)
+        )
+        gate.set()
+        await asyncio.gather(*client._background_tasks)
+        # The slots come back once the downloads really end
+        second.reset_mock()
+        await _answer_check(
+            client, _update_check_request(manifest_url=f"{URL_MANIFEST}?new")
+        )
+    assert first.call_count == 2
+    assert second.call_args.args[0].latest_version == "2.0.0"
+
+
+async def test_refused_update_checks_warn_once(
+    auth_client: APIClient, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level("DEBUG", logger="aioesphomeapi.client")
+    send = _subscribe(auth_client, MagicMock())
+    with patch.object(update_manifest_module.UpdateChecks, "start", return_value=False):
+        for _ in range(2):
+            await _answer_check(auth_client, _update_check_request())
+    assert send.call_count == 2
+    # A warning the first time on this connection, then debug
+    assert [
+        r.levelname for r in caplog.records if "Too many update checks" in r.message
+    ] == ["WARNING", "DEBUG"]
+
+
+async def test_update_check_reply_sent_before_cleanup(auth_client: APIClient) -> None:
+    send = _subscribe(auth_client, MagicMock())
+    with (
+        patch(
+            "aioesphomeapi.client.answer_update_check",
+            AsyncMock(return_value=(None, "")),
+        ),
+        patch.object(
+            update_manifest_module.UpdateChecks, "finish", side_effect=KeyError
+        ),
+    ):
+        auth_client._connection.process_packet(
+            165, _update_check_request().SerializeToString()
+        )
+        await asyncio.gather(*auth_client._background_tasks, return_exceptions=True)
+    # Empty answers echo the request id too
+    send.assert_called_once_with(
+        UpdateCheckResultRequest(key=1, device_id=2, request_id=3)
+    )
+
+
+async def test_update_check_reply_send_error_is_logged(
+    auth_client: APIClient, caplog: pytest.LogCaptureFixture
+) -> None:
+    send = _subscribe(auth_client, MagicMock())
+    send.side_effect = RuntimeError("bug")
+    with patch(
+        "aioesphomeapi.client.answer_update_check", AsyncMock(return_value=(None, ""))
+    ):
+        await _answer_check(auth_client, _update_check_request())
+    assert "Failed to answer the update check" in caplog.text
+
+
+async def test_update_check_error_still_answered(
+    auth_client: APIClient, caplog: pytest.LogCaptureFixture
+) -> None:
+    send = _subscribe(auth_client, MagicMock())
+    caplog.set_level("DEBUG", logger="aioesphomeapi.update_manifest")
+    with patch(
+        "aioesphomeapi.client.answer_update_check", side_effect=RuntimeError("bug")
+    ):
+        for _ in range(2):
+            await _answer_check(auth_client, _update_check_request())
+    # Empty answers echo the request id too
+    assert (
+        send.call_args_list
+        == [call(UpdateCheckResultRequest(key=1, device_id=2, request_id=3))] * 2
+    )
+    records = [
+        r for r in caplog.records if "Failed to check update manifest" in r.message
+    ]
+    # A traceback once, then debug while the same error repeats
+    assert [(r.levelname, bool(r.exc_info)) for r in records] == [
+        ("WARNING", True),
+        ("DEBUG", False),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("answered", "state", "notes"),
+    [
+        # The device kept no notes: they come from this client's answer
+        (
+            True,
+            UpdateStateResponse(key=1, device_id=2, latest_version="2.0.0"),
+            "notes",
+        ),
+        # Notes the device sent are kept
+        (
+            True,
+            UpdateStateResponse(
+                key=1, device_id=2, latest_version="2.0.0", release_summary="own"
+            ),
+            "own",
+        ),
+        # Another release, or another entity, gets no notes from the answer
+        (True, UpdateStateResponse(key=1, device_id=2, latest_version="3.0.0"), ""),
+        (True, UpdateStateResponse(key=1, device_id=3, latest_version="2.0.0"), ""),
+        # No check answered, no notes
+        (False, UpdateStateResponse(key=1, device_id=2, latest_version="2.0.0"), ""),
+    ],
+)
+@pytest.mark.parametrize("combined", [False, True])
+async def test_update_state_notes_from_the_check_answer(
+    auth_client: APIClient,
+    combined: bool,
+    answered: bool,
+    state: UpdateStateResponse,
+    notes: str,
+) -> None:
+    on_state = MagicMock()
+    _subscribe(auth_client, on_state, combined)
+    download = AsyncMock(return_value=(UPDATE_CHECK_MANIFEST, None, None))
+    with patch.object(update_manifest_module, "_download_manifest", download):
+        if answered:
+            await _answer_check(auth_client, _update_check_request())
+    auth_client._connection.process_packet(117, state.SerializeToString())
+    on_state.assert_called_once()
+    assert on_state.call_args.args[0].release_summary == notes
 
 
 async def test_subscribe_states_camera(auth_client: APIClient) -> None:
