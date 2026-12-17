@@ -104,7 +104,10 @@ from .api_pb2 import (  # type: ignore[attr-defined]
     TextCommandRequest,
     TimeCommandRequest,
     UnsubscribeBluetoothLEAdvertisementsRequest,
+    UpdateCheckRequest,
+    UpdateCheckResultRequest,
     UpdateCommandRequest,
+    UpdateStateResponse,
     ValveCommandRequest,
     VoiceAssistantAnnounceFinished,
     VoiceAssistantAnnounceRequest,
@@ -166,6 +169,7 @@ from .model import (
     BluetoothProxySubscriptionFlag,
     BluetoothScannerMode,
     BluetoothScannerStateResponse as BluetoothScannerStateResponseModel,
+    ClientFeature,
     ClimateFanMode,
     ClimateMode,
     ClimatePreset,
@@ -199,6 +203,7 @@ from .model import (
     SerialProxyRequestResponse as SerialProxyRequestResponseModel,
     SerialProxyRequestType,
     UpdateCommand,
+    UpdateState,
     UserService,
     UserServiceArgType,
     VoiceAssistantAnnounceFinished as VoiceAssistantAnnounceFinishedModel,
@@ -225,6 +230,12 @@ from .model_conversions import (
     SUBSCRIBE_STATES_RESPONSE_TYPES,
 )
 from .object_id import fill_missing_object_ids
+from .update_manifest import (
+    UpdateChecks,
+    answer_update_check,
+    log_unexpected_error,
+    url_for_log,
+)
 from .util import create_eager_task
 
 if TYPE_CHECKING:
@@ -370,6 +381,24 @@ def _fill_object_ids_if_needed(
 
 
 SUBSCRIBE_STATES_MSG_TYPES = (*SUBSCRIBE_STATES_RESPONSE_TYPES, CameraImageResponse)
+# Update states get their own handler, so the other states pay nothing for the release notes
+_STATE_MSG_TYPES_EXCEPT_UPDATE = tuple(
+    msg_type
+    for msg_type in SUBSCRIBE_STATES_MSG_TYPES
+    if msg_type is not UpdateStateResponse
+)
+
+
+def _on_update_state_msg(
+    on_state: Callable[[EntityState], None],
+    checks: UpdateChecks,
+    msg: UpdateStateResponse,
+) -> None:
+    """Fill the release notes of an update state from this client's check answer."""
+    if not msg.release_summary:
+        msg.release_summary = checks.summary(msg.key, msg.device_id, msg.latest_version)
+    on_state(UpdateState.from_pb(msg))
+
 
 LIST_ENTITIES_MSG_TYPES = (
     ListEntitiesDoneResponse,
@@ -453,14 +482,16 @@ class APIClient(APIClientBase):
         if self._connection is not None:
             msg = f"Already connected to {self.log_name}!"
             raise APIConnectionError(msg)
-        self._connection = APIConnection(
+        self._update_checks = UpdateChecks()
+        connection = self._connection = APIConnection(
             self._params,
             partial(self._on_stop, on_stop),
             self._debug_enabled,
             self.log_name,
             log_errors=log_errors,
         )
-        return self._connection
+        self._answer_update_checks_on(connection)
+        return connection
 
     async def start_resolve_host(
         self,
@@ -772,10 +803,12 @@ class APIClient(APIClientBase):
 
     def subscribe_states(self, on_state: Callable[[EntityState], None]) -> None:
         """Subscribe to state updates."""
-        self._get_connection().send_message_callback_response(
+        connection = self._get_connection()
+        self._add_update_state_callback(connection, on_state)
+        connection.send_message_callback_response(
             SubscribeStatesRequest(),
             partial(on_state_msg, on_state, {}),
-            SUBSCRIBE_STATES_MSG_TYPES,
+            _STATE_MSG_TYPES_EXCEPT_UPDATE,
         )
 
     def subscribe_logs(
@@ -1910,8 +1943,9 @@ class APIClient(APIClientBase):
         # Register callbacks first to avoid missing any messages
         connection.add_message_callback(
             partial(on_state_msg, on_state, {}),
-            SUBSCRIBE_STATES_MSG_TYPES,
+            _STATE_MSG_TYPES_EXCEPT_UPDATE,
         )
+        self._add_update_state_callback(connection, on_state)
         connection.add_message_callback(
             partial(on_home_assistant_action_request, on_service_call),
             (HomeassistantActionRequest,),
@@ -2336,6 +2370,95 @@ class APIClient(APIClientBase):
         self._get_connection().send_message(
             UpdateCommandRequest(key=key, command=command, device_id=device_id)
         )
+
+    def _add_update_state_callback(
+        self, connection: APIConnection, on_state: Callable[[EntityState], None]
+    ) -> None:
+        connection.add_message_callback(
+            partial(_on_update_state_msg, on_state, self._update_checks),
+            (UpdateStateResponse,),
+        )
+
+    def _answer_update_checks_on(self, connection: APIConnection) -> None:
+        """Answer the update checks the device sends, as the hello offers."""
+        if self._params.client_features & ClientFeature.UPDATE_CHECKS:
+            connection.add_message_callback(
+                partial(self._on_update_check_request, connection, self._update_checks),
+                (UpdateCheckRequest,),
+            )
+
+    def _on_update_check_request(
+        self, connection: APIConnection, checks: UpdateChecks, msg: UpdateCheckRequest
+    ) -> None:
+        checks.asked(msg.key, msg.device_id, msg.request_id)
+        if not checks.start(msg.manifest_url):
+            # The device downloads the manifest itself; a warning once per connection
+            _LOGGER.log(
+                logging.WARNING if checks.first_refusal() else logging.DEBUG,
+                "%s: Too many update checks at once; %s not checked",
+                self.log_name,
+                url_for_log(msg.manifest_url),
+            )
+            self._send_update_check_reply(connection, checks, msg, None)
+            return
+        self._create_background_task(self._answer_update_check(connection, checks, msg))
+
+    async def _answer_update_check(
+        self, connection: APIConnection, checks: UpdateChecks, msg: UpdateCheckRequest
+    ) -> None:
+        reply: UpdateCheckResultRequest | None = None
+        try:
+            reply, summary = await answer_update_check(msg)
+            if reply is not None:
+                checks.remember(
+                    msg.key,
+                    msg.device_id,
+                    msg.request_id,
+                    reply.latest_version,
+                    summary,
+                )
+        except Exception as err:  # noqa: BLE001
+            log_unexpected_error(
+                msg.manifest_url,
+                err,
+                f"{self.log_name}: Failed to check update manifest",
+            )
+        finally:
+            # The reply first: the device waits for it
+            self._send_update_check_reply(connection, checks, msg, reply)
+            checks.finish(msg.manifest_url)
+
+    def _send_update_check_reply(
+        self,
+        connection: APIConnection,
+        checks: UpdateChecks,
+        msg: UpdateCheckRequest,
+        reply: UpdateCheckResultRequest | None,
+    ) -> None:
+        # The device waits for an answer, so every path sends one; an empty one says
+        # "could not check". It may ask before the connection finishes, after the hello.
+        if reply is None:
+            # The device may now download the manifest itself; notes come from that
+            checks.forget(msg.key, msg.device_id, msg.request_id)
+            reply = UpdateCheckResultRequest(
+                key=msg.key, device_id=msg.device_id, request_id=msg.request_id
+            )
+        try:
+            connection.send_message(reply)
+        except APIConnectionError as err:
+            _LOGGER.debug(
+                "%s: Disconnected before answering the update check of %s: %s",
+                self.log_name,
+                url_for_log(msg.manifest_url),
+                err,
+            )
+        except Exception:
+            # Sent from a background task nobody awaits
+            _LOGGER.exception(
+                "%s: Failed to answer the update check of %s",
+                self.log_name,
+                url_for_log(msg.manifest_url),
+            )
 
     async def execute_service(
         self,

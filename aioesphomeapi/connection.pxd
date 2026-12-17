@@ -93,6 +93,7 @@ cdef class ConnectionParams:
     cdef public object timezone
     cdef public bint provide_time
     cdef public bint outgoing_connection_target
+    cdef public unsigned int client_features
 
 
 cdef class APIConnection:

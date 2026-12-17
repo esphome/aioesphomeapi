@@ -178,6 +178,12 @@ class SendspinFeature(enum.IntFlag):
     PAIRING_TOKEN = 1 << 0
 
 
+class ClientFeature(enum.IntFlag):
+    """What this client tells the device it can do, in HelloRequest.client_features."""
+
+    UPDATE_CHECKS = 1 << 0  # answers UpdateCheckRequest
+
+
 class CrashReportFlag(enum.IntFlag):
     PRESENT = 1 << 0
     BUILD_MATCHES = 1 << 1
@@ -2583,6 +2589,7 @@ __all__ = (
     "ButtonInfo",
     "CameraInfo",
     "CameraState",
+    "ClientFeature",
     "ClimateAction",
     "ClimateFanMode",
     "ClimateFeature",
