@@ -248,6 +248,7 @@ async def answer_update_check(
         latest_version=manifest.version,
         title=manifest.name,
         release_url=build.release_url,
+        firmware_path=build.path,
     )
     # The fields first, so a reply too large without the notes is not blamed on them
     if reply.ByteSize() > MAX_REPLY_BYTES:

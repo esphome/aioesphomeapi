@@ -70,6 +70,8 @@ def _answer(**kwargs: Any) -> UpdateCheckResultRequest:
         "title": "Device",
         "release_url": "https://example.invalid/notes",
         "release_summary": "for s3",
+        # As in the manifest: the device resolves it against the manifest URL
+        "firmware_path": "b.bin",
     }
     values.update(kwargs)
     return UpdateCheckResultRequest(**values)
