@@ -14,6 +14,8 @@ from aioesphomeapi.api_pb2 import (  # type: ignore[attr-defined]
     GetYamlResponse,
     SendspinPairingTokenRequest,
     SendspinPairingTokenResponse,
+    UpdateCheckRequest,
+    UpdateCheckResultRequest,
     WizardInputSetRequest,
 )
 from aioesphomeapi.core import (
@@ -59,6 +61,12 @@ def test_crash_report_message_ids() -> None:
     """The crash report messages map to their wire message ids."""
     assert MESSAGE_TYPE_TO_PROTO[163] is CrashReportRequest
     assert MESSAGE_TYPE_TO_PROTO[164] is CrashReportResponse
+
+
+def test_update_check_message_ids() -> None:
+    """The update check messages map to their wire message ids."""
+    assert MESSAGE_TYPE_TO_PROTO[165] is UpdateCheckRequest
+    assert MESSAGE_TYPE_TO_PROTO[166] is UpdateCheckResultRequest
 
 
 def test_unsupported_wizard_version_error_is_exported() -> None:
