@@ -20,6 +20,7 @@ from .model import (
     Event,
     FanDirection,
     FanState,
+    HumidifierState,
     LightState,
     LockEntityState,
     MediaPlayerEntityState,
@@ -314,6 +315,20 @@ def _format_media_player(
     return "\n".join(parts)
 
 
+def _format_humidifier(state: HumidifierState, info: EntityInfo | None) -> str | None:
+    if state.missing_state:
+        return None
+    tag = "humidifier"
+    parts = [f"[S][{tag}]: '{_name(info)}' >> {_on_off(state.state)}"]
+    if not isnan(state.current_humidity):
+        parts.append(_detail(tag, "Current Humidity", f"{state.current_humidity:.0f}%"))
+    if not isnan(state.target_humidity):
+        parts.append(_detail(tag, "Target Humidity", f"{state.target_humidity:.0f}%"))
+    if state.mode:
+        parts.append(_detail(tag, "Mode", state.mode))
+    return "\n".join(parts)
+
+
 def _format_water_heater(
     state: WaterHeaterState, info: EntityInfo | None
 ) -> str | None:
@@ -366,6 +381,7 @@ _STATE_FORMATTERS: dict[type, Callable[..., str | None]] = {
     CoverState: _format_cover,
     ValveState: _format_valve,
     FanState: _format_fan,
+    HumidifierState: _format_humidifier,
     LightState: _format_light,
     ClimateState: _format_climate,
     AlarmControlPanelEntityState: _format_alarm,

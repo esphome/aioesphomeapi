@@ -1318,6 +1318,35 @@ class LockEntityState(EntityState):
     )
 
 
+@_frozen_dataclass_decorator
+class HumidifierInfo(EntityInfo):
+    device_class: str = ""
+    min_humidity: float = converter_field(
+        default=0.0, converter=fix_float_single_double_conversion
+    )
+    max_humidity: float = converter_field(
+        default=0.0, converter=fix_float_single_double_conversion
+    )
+    humidity_step: float = converter_field(
+        default=0.0, converter=fix_float_single_double_conversion
+    )
+    supported_modes: list[str] = converter_field(default_factory=list, converter=list)
+
+
+@_frozen_dataclass_decorator
+class HumidifierState(EntityState):
+    state: bool = False
+    current_humidity: float = converter_field(
+        default=0.0, converter=fix_float_single_double_conversion
+    )
+    target_humidity: float = converter_field(
+        default=0.0, converter=fix_float_single_double_conversion
+    )
+    mode: str = ""
+    active: bool = False
+    missing_state: bool = False
+
+
 # ==================== VALVE ====================
 @_frozen_dataclass_decorator
 class ValveInfo(EntityInfo):
@@ -1803,6 +1832,7 @@ COMPONENT_TYPE_TO_INFO: dict[str, type[EntityInfo]] = {
     "text": TextInfo,
     "time": TimeInfo,
     "valve": ValveInfo,
+    "humidifier": HumidifierInfo,
     "event": EventInfo,
     "update": UpdateInfo,
     "water_heater": WaterHeaterInfo,
@@ -2421,6 +2451,7 @@ _TYPE_TO_NAME = {
     TextInfo: "text_info",
     TimeInfo: "time",
     ValveInfo: "valve",
+    HumidifierInfo: "humidifier",
     EventInfo: "event",
     UpdateInfo: "update",
     WaterHeaterInfo: "water_heater",
@@ -2600,6 +2631,8 @@ __all__ = (
     "FanState",
     "HomeassistantActionResponse",
     "HomeassistantServiceCall",
+    "HumidifierInfo",
+    "HumidifierState",
     "InfraredCapability",
     "InfraredInfo",
     "InfraredRFReceiveEvent",
