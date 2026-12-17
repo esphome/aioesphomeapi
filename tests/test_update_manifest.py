@@ -70,6 +70,7 @@ def _answer(**kwargs: Any) -> UpdateCheckResultRequest:
         "title": "Device",
         "release_url": "https://example.invalid/notes",
         "release_summary": "for s3",
+        "firmware_path": "b.bin",
     }
     values.update(kwargs)
     return UpdateCheckResultRequest(**values)
@@ -300,8 +301,26 @@ async def test_notes_too_long_for_the_device(
         assert await answer_update_check(_check(want_summary=want_summary)) == answer
 
 
-async def test_answer_too_long_for_the_device() -> None:
-    manifest = {**MANIFEST, "name": "x" * update_manifest.MAX_REPLY_BYTES}
+@pytest.mark.parametrize(
+    "manifest",
+    [
+        {**MANIFEST, "name": "x" * update_manifest.MAX_REPLY_BYTES},
+        # The path is a field the device needs, not notes that could be left out
+        {
+            **MANIFEST,
+            "builds": [
+                {
+                    "chipFamily": "ESP32-S3",
+                    "ota": {
+                        "path": "x" * update_manifest.MAX_REPLY_BYTES,
+                        "md5": "bb",
+                    },
+                }
+            ],
+        },
+    ],
+)
+async def test_answer_too_long_for_the_device(manifest: dict[str, Any]) -> None:
     download = AsyncMock(return_value=(manifest, None, None))
     with patch.object(update_manifest, "_download_manifest", download):
         assert await answer_update_check(_check(want_summary=False)) == NO_ANSWER
