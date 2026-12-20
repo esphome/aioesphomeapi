@@ -6,6 +6,11 @@ on:
     - cron: "30 0 * * *"  # Run daily at 00:30 UTC
   workflow_dispatch:
 
+# The shared workflow declares both, so the caller must grant them
+permissions:
+  issues: write
+  pull-requests: write
+
 jobs:
   lock:
     uses: esphome/workflows/.github/workflows/lock.yml@d15f17137d75eb3dd525f0d06ba531f93687bffc  # 2026.12.3
