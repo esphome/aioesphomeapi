@@ -1261,3 +1261,96 @@ async def test_resolve_host_mdns_raises_dns_fallback_still_works() -> None:
     assert len(ret) == 1
     assert ret[0].family == socket.AF_INET
     assert ret[0].sockaddr.address == str(TEST_IPv4)
+
+
+async def test_resolve_host_grace_does_not_block_other_hosts() -> None:
+    """A host's mDNS grace must not block another host's late DNS answer."""
+
+    def v4(addr: str) -> hr.AddrInfo:
+        return hr.AddrInfo(
+            family=socket.AF_INET,
+            type=socket.SOCK_STREAM,
+            proto=socket.IPPROTO_TCP,
+            sockaddr=hr.IPv4Sockaddr(address=addr, port=6052),
+        )
+
+    async def mock_zeroconf(
+        aiozc: object, short_host: str, port: int, *, timeout: float
+    ) -> list[hr.AddrInfo]:
+        # "a" mDNS is slow (outlives the resolve timeout); "b" mDNS never answers.
+        await asyncio.sleep(1.0 if short_host == "a" else 100.0)
+        return []
+
+    async def mock_getaddrinfo(host: str, port: int) -> list[hr.AddrInfo]:
+        if host.startswith("a"):
+            await asyncio.sleep(0)
+            return [v4("10.0.0.1")]
+        if host.startswith("b"):
+            await asyncio.sleep(0.02)  # late answer, must not be dropped
+            return [v4("10.0.0.2")]
+        msg = "Name or service not known"
+        raise OSError(None, msg)
+
+    with (
+        patch(
+            "aioesphomeapi.host_resolver._async_resolve_short_host_zeroconf",
+            side_effect=mock_zeroconf,
+        ),
+        patch(
+            "aioesphomeapi.host_resolver._async_resolve_host_getaddrinfo",
+            side_effect=mock_getaddrinfo,
+        ),
+    ):
+        ret = await hr.async_resolve_host(["a.local", "b.local"], 6052, timeout=0.1)
+
+    addresses = {a.sockaddr.address for a in ret}
+    assert "10.0.0.1" in addresses  # a's DNS answer
+    assert "10.0.0.2" in addresses  # b's late DNS answer survived a's mDNS grace
+
+
+async def test_resolve_host_bare_name_does_not_grace_mdns() -> None:
+    """A bare (non-.local) hostname must not wait out an mDNS grace."""
+    loop = asyncio.get_running_loop()
+
+    info = MagicMock(auto_spec=AsyncServiceInfo)
+    info.load_from_cache = Mock(return_value=False)
+    info.ip_addresses_by_version.side_effect = [[TEST_IPv6], [TEST_IPv4]]
+
+    completed = False
+
+    async def slow_mdns_request(
+        self: object, zc: object, *args: Any, **kwargs: Any
+    ) -> bool:
+        nonlocal completed
+        await asyncio.sleep(0.05)
+        completed = True
+        return True
+
+    info.async_request = slow_mdns_request  # type: ignore[method-assign]
+
+    async def getaddrinfo_ipv4(host: str, *args: Any, **kwargs: Any) -> list[tuple]:
+        if host == "printer":
+            await asyncio.sleep(0)
+            return [
+                (
+                    socket.AF_INET,
+                    socket.SOCK_STREAM,
+                    socket.IPPROTO_TCP,
+                    "canon",
+                    (str(TEST_IPv4), 6052),
+                )
+            ]
+        msg = f"Unexpected host {host}"
+        raise OSError(None, msg)
+
+    with (
+        patch("zeroconf.asyncio.AsyncServiceInfo", return_value=info),
+        patch.object(loop, "getaddrinfo", getaddrinfo_ipv4),
+    ):
+        ret = await hr.async_resolve_host(["printer"], 6052)
+
+    assert len(ret) == 1
+    assert ret[0].family == socket.AF_INET
+    assert ret[0].sockaddr.address == str(TEST_IPv4)
+    # The mDNS task was cancelled, not given a grace period, so it never finished.
+    assert completed is False
