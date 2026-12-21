@@ -28,6 +28,12 @@ _LOGGER = logging.getLogger(__name__)
 
 SERVICE_TYPE = "_esphomelib._tcp.local."
 RESOLVE_TIMEOUT = 30.0
+# After a faster DNS answer resolves a .local host, how long to keep waiting
+# for its mDNS answer before accepting the (often IPv4-only) DNS result. A
+# normal LAN mDNS response arrives in milliseconds; this caps the added
+# latency when mDNS is genuinely absent while still letting a dual-stack mDNS
+# answer through so its addresses are not discarded.
+_MDNS_SETTLE_GRACE = 2.0
 
 
 @dataclass(frozen=True)
@@ -366,17 +372,27 @@ def _make_resolution_coros(
     port: int,
     aiozc: AsyncZeroconf | None,
     timeout: float,
-) -> list[Coroutine[Any, Any, list[AddrInfo]]]:
-    """Build the resolution coroutines to race for a single host."""
-    coros: list[Coroutine[Any, Any, list[AddrInfo]]] = []
+) -> list[tuple[Coroutine[Any, Any, list[AddrInfo]], bool]]:
+    """Build the resolution coroutines to race for a single host.
+
+    Each entry is ``(coroutine, is_mdns)``; ``is_mdns`` marks the mDNS source
+    so the resolver can give it a bounded grace when a faster DNS answer
+    arrives first (see :func:`_await_pending_mdns`).
+    """
+    coros: list[tuple[Coroutine[Any, Any, list[AddrInfo]], bool]] = []
     if aiozc and host_is_local_name(host):
         short_host = host.partition(".")[0]
         coros.append(
-            _async_resolve_short_host_zeroconf(aiozc, short_host, port, timeout=timeout)
+            (
+                _async_resolve_short_host_zeroconf(
+                    aiozc, short_host, port, timeout=timeout
+                ),
+                True,
+            )
         )
 
     _LOGGER.debug("Adding DNS resolution task for %s", host)
-    coros.append(_async_resolve_host_getaddrinfo(host, port))
+    coros.append((_async_resolve_host_getaddrinfo(host, port), False))
 
     # If the host ends with .local, also try without the suffix in parallel
     # This handles cases where mDNS resolution might fail but the hostname
@@ -391,7 +407,7 @@ def _make_resolution_coros(
                 "Also adding DNS resolution without .local suffix for %s",
                 stripped,
             )
-            coros.append(_async_resolve_host_getaddrinfo(stripped, port))
+            coros.append((_async_resolve_host_getaddrinfo(stripped, port), False))
 
     return coros
 
@@ -432,6 +448,72 @@ def _cancel_sibling_tasks(
     return tasks_to_cleanup
 
 
+def _start_resolution_tasks(
+    hosts: list[str],
+    port: int,
+    aiozc: AsyncZeroconf | None,
+    timeout: float,
+    resolve_results: defaultdict[str, list[AddrInfo]],
+    exceptions: list[BaseException],
+    resolve_task_to_host: dict[asyncio.Task[list[AddrInfo]], str],
+    host_tasks: defaultdict[str, set[asyncio.Task[list[AddrInfo]]]],
+    mdns_tasks: set[asyncio.Task[list[AddrInfo]]],
+) -> None:
+    """Create and start one task per resolution source for each host.
+
+    Tasks that finish eagerly are drained immediately; the rest are recorded in
+    ``resolve_task_to_host`` / ``host_tasks`` for the main wait loop. mDNS tasks
+    are also recorded in ``mdns_tasks`` so the loop can give them a bounded
+    grace before accepting a faster DNS answer.
+    """
+    for host in hosts:
+        for coro, is_mdns in _make_resolution_coros(host, port, aiozc, timeout):
+            task = create_eager_task(coro)
+            if is_mdns:
+                mdns_tasks.add(task)
+            if task.done():
+                if exc := task.exception():
+                    exceptions.append(exc)
+                else:
+                    resolve_results[host].extend(task.result())
+            else:
+                resolve_task_to_host[task] = host
+                host_tasks[host].add(task)
+
+
+async def _await_pending_mdns(
+    finished_hosts: set[str],
+    host_tasks: defaultdict[str, set[asyncio.Task[list[AddrInfo]]]],
+    resolve_task_to_host: dict[asyncio.Task[list[AddrInfo]], str],
+    mdns_tasks: set[asyncio.Task[list[AddrInfo]]],
+    resolve_results: defaultdict[str, list[AddrInfo]],
+    exceptions: list[BaseException],
+) -> None:
+    """Merge any still-pending mDNS answer for hosts a DNS lookup just resolved.
+
+    A fast DNS fallback (often IPv4-only, e.g. a router answering the bare
+    hostname) must not cancel a slower mDNS answer that may carry addresses the
+    fallback lacks. Give each host's pending mDNS task a bounded grace to also
+    return, then union its addresses. A task that does not finish in time is
+    left in place for the caller to cancel as usual.
+    """
+    for host in finished_hosts:
+        pending = [task for task in host_tasks.get(host, ()) if task in mdns_tasks]
+        if not pending:
+            continue
+        await asyncio.wait(pending, timeout=_MDNS_SETTLE_GRACE)
+        for task in pending:
+            if not task.done():
+                continue
+            resolve_task_to_host.pop(task, None)
+            host_tasks[host].discard(task)
+            mdns_tasks.discard(task)
+            if exc := task.exception():
+                exceptions.append(exc)
+            elif result := task.result():
+                resolve_results[host].extend(result)
+
+
 async def _async_resolve_host(
     hosts: list[str],
     port: int,
@@ -442,8 +524,11 @@ async def _async_resolve_host(
 ) -> None:
     """Resolve hosts in parallel.
 
-    As soon as we get a result for a host, we will cancel
-    all other tasks trying to resolve that host.
+    A host is resolved as soon as one of its sources (mDNS or getaddrinfo)
+    returns a result; any still-pending getaddrinfo tasks for that host are
+    cancelled. A still-pending mDNS task is instead given a bounded grace
+    (see :func:`_await_pending_mdns`) so a fast DNS fallback does not discard
+    the addresses mDNS would have returned.
 
     This function will resolve hosts in parallel using
     both mDNS and getaddrinfo.
@@ -454,19 +539,20 @@ async def _async_resolve_host(
     """
     resolve_task_to_host: dict[asyncio.Task[list[AddrInfo]], str] = {}
     host_tasks: defaultdict[str, set[asyncio.Task[list[AddrInfo]]]] = defaultdict(set)
+    mdns_tasks: set[asyncio.Task[list[AddrInfo]]] = set()
 
     try:
-        for host in hosts:
-            for coro in _make_resolution_coros(host, port, aiozc, timeout):
-                task = create_eager_task(coro)
-                if task.done():
-                    if exc := task.exception():
-                        exceptions.append(exc)
-                    else:
-                        resolve_results[host].extend(task.result())
-                else:
-                    resolve_task_to_host[task] = host
-                    host_tasks[host].add(task)
+        _start_resolution_tasks(
+            hosts,
+            port,
+            aiozc,
+            timeout,
+            resolve_results,
+            exceptions,
+            resolve_task_to_host,
+            host_tasks,
+            mdns_tasks,
+        )
 
         while resolve_task_to_host:
             done, _ = await asyncio.wait(
@@ -475,6 +561,17 @@ async def _async_resolve_host(
             )
             finished_hosts = _drain_done_tasks(
                 done, resolve_task_to_host, host_tasks, resolve_results, exceptions
+            )
+            # Give a host's still-pending mDNS task a bounded chance to return
+            # before accepting the (often IPv4-only) DNS answer, so valid
+            # addresses are not discarded.
+            await _await_pending_mdns(
+                finished_hosts,
+                host_tasks,
+                resolve_task_to_host,
+                mdns_tasks,
+                resolve_results,
+                exceptions,
             )
             # We got a result for a host, cancel
             # any other tasks trying to resolve

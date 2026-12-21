@@ -1055,3 +1055,103 @@ async def test_async_resolve_host_partial_success_with_timeout():
         assert len(results) == 1
         assert results[0].sockaddr.address == "192.168.1.100"
         assert results[0].sockaddr.port == 6053
+
+
+async def test_resolve_host_stripped_dns_wins_preserves_ipv6_mdns() -> None:
+    """A fast IPv4-only DNS fallback must not discard a dual-stack mDNS answer.
+
+    The bare-hostname (stripped-.local) DNS lookup resolves to IPv4 only and
+    returns before mDNS. The resolver must still surface the device's IPv6
+    addresses by waiting out the bounded mDNS grace and unioning the results.
+    """
+    loop = asyncio.get_running_loop()
+
+    # mDNS: dual-stack, but slower than the DNS fallback so DNS wins the race.
+    info = MagicMock(auto_spec=AsyncServiceInfo)
+    info.load_from_cache = Mock(return_value=False)
+    info.ip_addresses_by_version.side_effect = [
+        [TEST_IPv6],  # IPVersion.V6Only
+        [TEST_IPv4],  # IPVersion.V4Only
+    ]
+
+    async def slow_mdns_request(self: object, zc: object, *args: Any, **kwargs: Any) -> bool:
+        await asyncio.sleep(0.05)
+        return True
+
+    info.async_request = slow_mdns_request  # type: ignore[method-assign]
+
+    async def getaddrinfo_ipv4_only(host: str, *args: Any, **kwargs: Any) -> list[tuple]:
+        if host == "example.local":
+            msg = "Name or service not known"
+            raise OSError(None, msg)
+        if host == "example":
+            await asyncio.sleep(0)
+            return [
+                (
+                    socket.AF_INET,
+                    socket.SOCK_STREAM,
+                    socket.IPPROTO_TCP,
+                    "canon",
+                    (str(TEST_IPv4), 6052),
+                )
+            ]
+        msg = f"Unexpected host {host}"
+        raise OSError(None, msg)
+
+    with (
+        patch("zeroconf.asyncio.AsyncServiceInfo", return_value=info),
+        patch.object(loop, "getaddrinfo", getaddrinfo_ipv4_only),
+    ):
+        ret = await hr.async_resolve_host(["example.local"], 6052)
+
+    families = {a.family for a in ret}
+    assert socket.AF_INET6 in families, "IPv6 mDNS candidate was discarded"
+    assert socket.AF_INET in families, "DNS fallback IPv4 candidate was discarded"
+
+
+async def test_resolve_host_mdns_fails_dns_fallback_still_works() -> None:
+    """A failing mDNS answer must not block the bare-hostname DNS fallback.
+
+    mDNS returns no addresses (and finishes within the grace window); the
+    stripped-.local DNS lookup succeeds with an IPv4 answer. The resolver must
+    return that IPv4 answer after the mDNS grace elapses.
+    """
+    loop = asyncio.get_running_loop()
+
+    info = MagicMock(auto_spec=AsyncServiceInfo)
+    info.load_from_cache = Mock(return_value=False)
+    info.ip_addresses_by_version.return_value = []  # mDNS yields nothing
+
+    async def slow_mdns_request(self: object, zc: object, *args: Any, **kwargs: Any) -> bool:
+        await asyncio.sleep(0.05)
+        return False
+
+    info.async_request = slow_mdns_request  # type: ignore[method-assign]
+
+    async def getaddrinfo_fallback(host: str, *args: Any, **kwargs: Any) -> list[tuple]:
+        if host == "example.local":
+            msg = "Name or service not known"
+            raise OSError(None, msg)
+        if host == "example":
+            await asyncio.sleep(0)
+            return [
+                (
+                    socket.AF_INET,
+                    socket.SOCK_STREAM,
+                    socket.IPPROTO_TCP,
+                    "canon",
+                    (str(TEST_IPv4), 6052),
+                )
+            ]
+        msg = f"Unexpected host {host}"
+        raise OSError(None, msg)
+
+    with (
+        patch("zeroconf.asyncio.AsyncServiceInfo", return_value=info),
+        patch.object(loop, "getaddrinfo", getaddrinfo_fallback),
+    ):
+        ret = await hr.async_resolve_host(["example.local"], 6052)
+
+    assert len(ret) == 1
+    assert ret[0].family == socket.AF_INET
+    assert ret[0].sockaddr.address == str(TEST_IPv4)
