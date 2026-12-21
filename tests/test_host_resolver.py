@@ -1074,13 +1074,17 @@ async def test_resolve_host_stripped_dns_wins_preserves_ipv6_mdns() -> None:
         [TEST_IPv4],  # IPVersion.V4Only
     ]
 
-    async def slow_mdns_request(self: object, zc: object, *args: Any, **kwargs: Any) -> bool:
+    async def slow_mdns_request(
+        self: object, zc: object, *args: Any, **kwargs: Any
+    ) -> bool:
         await asyncio.sleep(0.05)
         return True
 
     info.async_request = slow_mdns_request  # type: ignore[method-assign]
 
-    async def getaddrinfo_ipv4_only(host: str, *args: Any, **kwargs: Any) -> list[tuple]:
+    async def getaddrinfo_ipv4_only(
+        host: str, *args: Any, **kwargs: Any
+    ) -> list[tuple]:
         if host == "example.local":
             msg = "Name or service not known"
             raise OSError(None, msg)
@@ -1122,7 +1126,9 @@ async def test_resolve_host_mdns_fails_dns_fallback_still_works() -> None:
     info.load_from_cache = Mock(return_value=False)
     info.ip_addresses_by_version.return_value = []  # mDNS yields nothing
 
-    async def slow_mdns_request(self: object, zc: object, *args: Any, **kwargs: Any) -> bool:
+    async def slow_mdns_request(
+        self: object, zc: object, *args: Any, **kwargs: Any
+    ) -> bool:
         await asyncio.sleep(0.05)
         return False
 
