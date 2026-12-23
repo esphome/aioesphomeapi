@@ -39,6 +39,7 @@ from aioesphomeapi.api_pb2 import (
     BluetoothLERawAdvertisement,
     BluetoothLERawAdvertisementsResponse,
     BluetoothProxyCapabilities as BluetoothProxyCapabilitiesPb,
+    BluetoothReadRSSIResponse,
     BluetoothScannerMode,
     BluetoothScannerSetModeRequest,
     BluetoothScannerState,
@@ -150,6 +151,7 @@ from aioesphomeapi.core import (
     APIConnectionError,
     BluetoothConnectionParamsAPIError,
     BluetoothGATTAPIError,
+    BluetoothReadRSSIAPIError,
     ConnectionNotEstablishedAPIError,
     PingFailedAPIError,
     SocketClosedAPIError,
@@ -2483,6 +2485,55 @@ async def test_bluetooth_set_connection_params_error(
     mock_data_received(protocol, generate_plaintext_packet(response))
     with pytest.raises(BluetoothConnectionParamsAPIError):
         await set_params_task
+
+
+async def test_bluetooth_read_rssi(
+    api_client: tuple[
+        APIClient, APIConnection, asyncio.Transport, APIPlaintextFrameHelper
+    ],
+) -> None:
+    """Test bluetooth_device_read_rssi returns only the matching device's RSSI."""
+    client, _connection, _transport, protocol = api_client
+    rssi_task = asyncio.create_task(client.bluetooth_device_read_rssi(1234))
+    await asyncio.sleep(0)
+    wrong_response: message.Message = BluetoothReadRSSIResponse(address=5678, rssi=-40)
+    mock_data_received(protocol, generate_plaintext_packet(wrong_response))
+    assert not rssi_task.done()
+    response: message.Message = BluetoothReadRSSIResponse(address=1234, rssi=-72)
+    mock_data_received(protocol, generate_plaintext_packet(response))
+    assert await rssi_task == -72
+
+
+async def test_bluetooth_read_rssi_connection_drops(
+    api_client: tuple[
+        APIClient, APIConnection, asyncio.Transport, APIPlaintextFrameHelper
+    ],
+) -> None:
+    """Test connection drop during bluetooth_device_read_rssi."""
+    client, _connection, _transport, protocol = api_client
+    rssi_task = asyncio.create_task(client.bluetooth_device_read_rssi(1234))
+    await asyncio.sleep(0)
+    response: message.Message = BluetoothDeviceConnectionResponse(
+        address=1234, connected=False, error=13
+    )
+    mock_data_received(protocol, generate_plaintext_packet(response))
+    with pytest.raises(BluetoothConnectionDroppedError):
+        await rssi_task
+
+
+async def test_bluetooth_read_rssi_error(
+    api_client: tuple[
+        APIClient, APIConnection, asyncio.Transport, APIPlaintextFrameHelper
+    ],
+) -> None:
+    """Test bluetooth_device_read_rssi with error response."""
+    client, _connection, _transport, protocol = api_client
+    rssi_task = asyncio.create_task(client.bluetooth_device_read_rssi(1234))
+    await asyncio.sleep(0)
+    response: message.Message = BluetoothReadRSSIResponse(address=1234, error=-1)
+    mock_data_received(protocol, generate_plaintext_packet(response))
+    with pytest.raises(BluetoothReadRSSIAPIError):
+        await rssi_task
 
 
 @pytest.mark.parametrize(

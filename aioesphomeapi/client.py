@@ -36,6 +36,8 @@ from .api_pb2 import (  # type: ignore[attr-defined]
     BluetoothGATTWriteResponse,
     BluetoothLEAdvertisementResponse,
     BluetoothLERawAdvertisementsResponse,
+    BluetoothReadRSSIRequest,
+    BluetoothReadRSSIResponse,
     BluetoothScannerSetModeRequest,
     BluetoothScannerStateResponse,
     BluetoothSetConnectionParamsRequest,
@@ -148,6 +150,7 @@ from .core import (
     BluetoothConnectionDroppedError,
     BluetoothConnectionParamsAPIError,
     BluetoothGATTAPIError,
+    BluetoothReadRSSIAPIError,
     TimeoutAPIError,
     to_human_readable_address,
     to_human_readable_gatt_error,
@@ -1614,6 +1617,26 @@ class APIClient(APIClientBase):
         resp: BluetoothSetConnectionParamsResponse = response
         if resp.error != 0:
             raise BluetoothConnectionParamsAPIError(address, resp.error)
+
+    async def bluetooth_device_read_rssi(
+        self, address: int, timeout: float = DEFAULT_BLE_TIMEOUT
+    ) -> int:
+        """Read the RSSI of an open connection in dBm, 127 if not available."""
+        msg_types = (BluetoothReadRSSIResponse,)
+        types_with_response = (BluetoothDeviceConnectionResponse, *msg_types)
+        [response] = await self._get_connection().send_messages_await_response_complex(
+            (BluetoothReadRSSIRequest(address=address),),
+            partial(on_bluetooth_message_types, address, types_with_response),
+            partial(on_bluetooth_message_types, address, types_with_response),
+            types_with_response,
+            timeout,
+        )
+        self._raise_for_ble_connection_change(address, response, msg_types)
+        resp: BluetoothReadRSSIResponse = response
+        if resp.error != 0:
+            raise BluetoothReadRSSIAPIError(address, resp.error)
+        rssi: int = resp.rssi
+        return rssi
 
     async def bluetooth_device_disconnect(
         self, address: int, timeout: float = DEFAULT_BLE_DISCONNECT_TIMEOUT
