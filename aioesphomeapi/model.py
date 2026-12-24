@@ -144,6 +144,7 @@ class BluetoothProxyFeature(enum.IntFlag):
     RAW_ADVERTISEMENTS = 1 << 5
     FEATURE_STATE_AND_MODE = 1 << 6
     CONNECTION_PARAMS_SETTING = 1 << 7
+    RSSI_READING = 1 << 8
 
 
 class ClimateFeature(enum.IntFlag):

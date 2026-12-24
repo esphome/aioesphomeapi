@@ -34,6 +34,8 @@ from .api_pb2 import (  # type: ignore[attr-defined]
     BluetoothGATTWriteResponse,
     BluetoothLEAdvertisementResponse,
     BluetoothLERawAdvertisementsResponse,
+    BluetoothReadRSSIRequest,
+    BluetoothReadRSSIResponse,
     BluetoothScannerSetModeRequest,
     BluetoothScannerStateResponse,
     BluetoothSetConnectionParamsRequest,
@@ -434,6 +436,17 @@ class BluetoothConnectionParamsAPIError(APIConnectionError):
         self.error_code = error
 
 
+class BluetoothReadRSSIAPIError(APIConnectionError):
+    def __init__(self, address: int, error: int) -> None:
+        super().__init__(
+            f"Error reading BLE connection RSSI for "
+            f"{to_human_readable_address(address)}: "
+            f"{to_human_readable_gatt_error(error)} ({error})"
+        )
+        self.address = address
+        self.error_code = error
+
+
 MESSAGE_TYPE_TO_PROTO = {
     1: HelloRequest,
     2: HelloResponse,
@@ -601,6 +614,8 @@ MESSAGE_TYPE_TO_PROTO = {
     164: CrashReportResponse,
     165: UpdateCheckRequest,
     166: UpdateCheckResultRequest,
+    167: BluetoothReadRSSIRequest,
+    168: BluetoothReadRSSIResponse,
 }
 
 MESSAGE_NUMBER_TO_PROTO = tuple(MESSAGE_TYPE_TO_PROTO.values())
