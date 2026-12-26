@@ -28,6 +28,12 @@ _LOGGER = logging.getLogger(__name__)
 
 SERVICE_TYPE = "_esphomelib._tcp.local."
 RESOLVE_TIMEOUT = 30.0
+# After a faster DNS answer resolves a .local host, how long to keep waiting
+# for its mDNS answer before accepting the (often IPv4-only) DNS result. A
+# normal LAN mDNS response arrives in milliseconds; this caps the added
+# latency when mDNS is genuinely absent while still letting a dual-stack mDNS
+# answer through so its addresses are not discarded.
+_MDNS_SETTLE_GRACE = 2.0
 
 
 @dataclass(frozen=True)
@@ -366,17 +372,27 @@ def _make_resolution_coros(
     port: int,
     aiozc: AsyncZeroconf | None,
     timeout: float,
-) -> list[Coroutine[Any, Any, list[AddrInfo]]]:
-    """Build the resolution coroutines to race for a single host."""
-    coros: list[Coroutine[Any, Any, list[AddrInfo]]] = []
+) -> list[tuple[Coroutine[Any, Any, list[AddrInfo]], bool]]:
+    """Build the resolution coroutines to race for a single host.
+
+    Each entry is ``(coroutine, is_mdns)``; ``is_mdns`` marks the mDNS source
+    so the resolver can give it a bounded grace when a faster DNS answer
+    arrives first (see :func:`_await_pending_mdns`).
+    """
+    coros: list[tuple[Coroutine[Any, Any, list[AddrInfo]], bool]] = []
     if aiozc and host_is_local_name(host):
         short_host = host.partition(".")[0]
         coros.append(
-            _async_resolve_short_host_zeroconf(aiozc, short_host, port, timeout=timeout)
+            (
+                _async_resolve_short_host_zeroconf(
+                    aiozc, short_host, port, timeout=timeout
+                ),
+                True,
+            )
         )
 
     _LOGGER.debug("Adding DNS resolution task for %s", host)
-    coros.append(_async_resolve_host_getaddrinfo(host, port))
+    coros.append((_async_resolve_host_getaddrinfo(host, port), False))
 
     # If the host ends with .local, also try without the suffix in parallel
     # This handles cases where mDNS resolution might fail but the hostname
@@ -391,7 +407,7 @@ def _make_resolution_coros(
                 "Also adding DNS resolution without .local suffix for %s",
                 stripped,
             )
-            coros.append(_async_resolve_host_getaddrinfo(stripped, port))
+            coros.append((_async_resolve_host_getaddrinfo(stripped, port), False))
 
     return coros
 
@@ -432,6 +448,103 @@ def _cancel_sibling_tasks(
     return tasks_to_cleanup
 
 
+def _start_resolution_tasks(
+    hosts: list[str],
+    port: int,
+    aiozc: AsyncZeroconf | None,
+    timeout: float,
+    resolve_results: defaultdict[str, list[AddrInfo]],
+    exceptions: list[BaseException],
+    resolve_task_to_host: dict[asyncio.Task[list[AddrInfo]], str],
+    host_tasks: defaultdict[str, set[asyncio.Task[list[AddrInfo]]]],
+    mdns_tasks: set[asyncio.Task[list[AddrInfo]]],
+) -> None:
+    """Create and start one task per resolution source for each host.
+
+    Tasks that finish eagerly are drained immediately; the rest are recorded in
+    ``resolve_task_to_host`` / ``host_tasks`` for the main wait loop. mDNS tasks
+    are also recorded in ``mdns_tasks`` so the loop can give them a bounded
+    grace before accepting a faster DNS answer.
+    """
+    for host in hosts:
+        for coro, is_mdns in _make_resolution_coros(host, port, aiozc, timeout):
+            task = create_eager_task(coro)
+            if is_mdns:
+                mdns_tasks.add(task)
+            if task.done():
+                if exc := task.exception():
+                    exceptions.append(exc)
+                else:
+                    resolve_results[host].extend(task.result())
+            else:
+                resolve_task_to_host[task] = host
+                host_tasks[host].add(task)
+
+
+def _expire_graces(
+    grace_deadlines: dict[str, float],
+    host_tasks: defaultdict[str, set[asyncio.Task[list[AddrInfo]]]],
+    resolve_task_to_host: dict[asyncio.Task[list[AddrInfo]], str],
+    now: float,
+) -> list[asyncio.Task[list[AddrInfo]]]:
+    """Cancel the preserved mDNS tasks whose grace deadline has passed."""
+    expired = {host for host, deadline in grace_deadlines.items() if deadline <= now}
+    for host in expired:
+        grace_deadlines.pop(host, None)
+    return _cancel_sibling_tasks(expired, host_tasks, resolve_task_to_host)
+
+
+def _has_ipv6(addrs: list[AddrInfo]) -> bool:
+    """Return whether ``addrs`` already contains an IPv6 address."""
+    return any(addr.family == socket.AF_INET6 for addr in addrs)
+
+
+def _finalize_resolved_hosts(
+    finished_hosts: set[str],
+    resolve_results: defaultdict[str, list[AddrInfo]],
+    host_tasks: defaultdict[str, set[asyncio.Task[list[AddrInfo]]]],
+    resolve_task_to_host: dict[asyncio.Task[list[AddrInfo]], str],
+    mdns_tasks: set[asyncio.Task[list[AddrInfo]]],
+    grace_deadlines: dict[str, float],
+    now: float,
+) -> list[asyncio.Task[list[AddrInfo]]]:
+    """Cancel tasks for hosts that just produced a result.
+
+    A ``.local`` host whose mDNS task is still pending and whose result so far
+    is IPv4-only keeps that mDNS task under a grace deadline (so a fast,
+    IPv4-only DNS fallback does not discard the mDNS IPv6 addresses) while its
+    other tasks are cancelled. A host whose result already contains IPv6 is
+    fully resolved and every remaining task is cancelled — waiting out the
+    grace could not add a missing address family. A host whose mDNS has since
+    settled drops its grace deadline. Returns the cancelled tasks.
+    """
+    # A host whose mDNS settled no longer needs its grace deadline.
+    for host in list(grace_deadlines):
+        if not any(task in mdns_tasks for task in host_tasks.get(host, ())):
+            grace_deadlines.pop(host, None)
+
+    tasks_to_cleanup: list[asyncio.Task[list[AddrInfo]]] = []
+    for host in finished_hosts:
+        remaining = host_tasks[host]
+        if (
+            address_is_local(host)
+            and any(task in mdns_tasks for task in remaining)
+            and not _has_ipv6(resolve_results[host])
+        ):
+            grace_deadlines.setdefault(host, now + _MDNS_SETTLE_GRACE)
+            preserved = {task for task in remaining if task in mdns_tasks}
+            tasks_to_cleanup.extend(remaining - preserved)
+            host_tasks[host] = preserved
+        else:
+            host_tasks.pop(host, None)
+            tasks_to_cleanup.extend(remaining)
+
+    for task in tasks_to_cleanup:
+        resolve_task_to_host.pop(task, None)
+        task.cancel()
+    return tasks_to_cleanup
+
+
 async def _async_resolve_host(
     hosts: list[str],
     port: int,
@@ -442,8 +555,15 @@ async def _async_resolve_host(
 ) -> None:
     """Resolve hosts in parallel.
 
-    As soon as we get a result for a host, we will cancel
-    all other tasks trying to resolve that host.
+    A host is resolved as soon as one of its sources (mDNS or getaddrinfo)
+    returns a result; its remaining getaddrinfo tasks are cancelled
+    immediately. For a ``.local`` host whose DNS answer arrives before its
+    mDNS answer and is IPv4-only, the mDNS task is kept under a bounded grace
+    deadline (``_MDNS_SETTLE_GRACE``) so its IPv6 addresses are not discarded,
+    and cancelled if the deadline passes. If the DNS answer already includes
+    IPv6, the mDNS task is cancelled immediately — waiting could not add a
+    missing address family. The grace is a deadline on the shared wait, so it
+    neither blocks draining other hosts nor serialises across hosts.
 
     This function will resolve hosts in parallel using
     both mDNS and getaddrinfo.
@@ -454,34 +574,54 @@ async def _async_resolve_host(
     """
     resolve_task_to_host: dict[asyncio.Task[list[AddrInfo]], str] = {}
     host_tasks: defaultdict[str, set[asyncio.Task[list[AddrInfo]]]] = defaultdict(set)
+    mdns_tasks: set[asyncio.Task[list[AddrInfo]]] = set()
+    grace_deadlines: dict[str, float] = {}
 
     try:
-        for host in hosts:
-            for coro in _make_resolution_coros(host, port, aiozc, timeout):
-                task = create_eager_task(coro)
-                if task.done():
-                    if exc := task.exception():
-                        exceptions.append(exc)
-                    else:
-                        resolve_results[host].extend(task.result())
-                else:
-                    resolve_task_to_host[task] = host
-                    host_tasks[host].add(task)
+        _start_resolution_tasks(
+            hosts,
+            port,
+            aiozc,
+            timeout,
+            resolve_results,
+            exceptions,
+            resolve_task_to_host,
+            host_tasks,
+            mdns_tasks,
+        )
+
+        loop = asyncio.get_running_loop()
 
         while resolve_task_to_host:
+            # Wake when the next task completes or the earliest grace expires.
+            wait_timeout: float | None = None
+            if grace_deadlines:
+                wait_timeout = max(0.0, min(grace_deadlines.values()) - loop.time())
+
             done, _ = await asyncio.wait(
                 resolve_task_to_host,
                 return_when=asyncio.FIRST_COMPLETED,
+                timeout=wait_timeout,
             )
-            finished_hosts = _drain_done_tasks(
-                done, resolve_task_to_host, host_tasks, resolve_results, exceptions
-            )
-            # We got a result for a host, cancel
-            # any other tasks trying to resolve
-            # it as we are done with that host
-            tasks_to_cleanup = _cancel_sibling_tasks(
-                finished_hosts, host_tasks, resolve_task_to_host
-            )
+
+            if not done:
+                tasks_to_cleanup = _expire_graces(
+                    grace_deadlines, host_tasks, resolve_task_to_host, loop.time()
+                )
+            else:
+                finished_hosts = _drain_done_tasks(
+                    done, resolve_task_to_host, host_tasks, resolve_results, exceptions
+                )
+                tasks_to_cleanup = _finalize_resolved_hosts(
+                    finished_hosts,
+                    resolve_results,
+                    host_tasks,
+                    resolve_task_to_host,
+                    mdns_tasks,
+                    grace_deadlines,
+                    loop.time(),
+                )
+
             if tasks_to_cleanup:
                 # Use ``gather`` with ``return_exceptions=True`` so that
                 # ``CancelledError`` from the cancelled child tasks is not
