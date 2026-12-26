@@ -494,8 +494,14 @@ def _expire_graces(
     return _cancel_sibling_tasks(expired, host_tasks, resolve_task_to_host)
 
 
+def _has_ipv6(addrs: list[AddrInfo]) -> bool:
+    """Return whether ``addrs`` already contains an IPv6 address."""
+    return any(addr.family == socket.AF_INET6 for addr in addrs)
+
+
 def _finalize_resolved_hosts(
     finished_hosts: set[str],
+    resolve_results: defaultdict[str, list[AddrInfo]],
     host_tasks: defaultdict[str, set[asyncio.Task[list[AddrInfo]]]],
     resolve_task_to_host: dict[asyncio.Task[list[AddrInfo]], str],
     mdns_tasks: set[asyncio.Task[list[AddrInfo]]],
@@ -504,11 +510,13 @@ def _finalize_resolved_hosts(
 ) -> list[asyncio.Task[list[AddrInfo]]]:
     """Cancel tasks for hosts that just produced a result.
 
-    A ``.local`` host whose mDNS task is still pending keeps that task under a
-    grace deadline (so a fast, often IPv4-only DNS fallback does not discard
-    the mDNS addresses) while its other tasks are cancelled. Any other host is
-    fully resolved and every remaining task is cancelled. A host whose mDNS has
-    since settled drops its grace deadline. Returns the cancelled tasks.
+    A ``.local`` host whose mDNS task is still pending and whose result so far
+    is IPv4-only keeps that mDNS task under a grace deadline (so a fast,
+    IPv4-only DNS fallback does not discard the mDNS IPv6 addresses) while its
+    other tasks are cancelled. A host whose result already contains IPv6 is
+    fully resolved and every remaining task is cancelled — waiting out the
+    grace could not add a missing address family. A host whose mDNS has since
+    settled drops its grace deadline. Returns the cancelled tasks.
     """
     # A host whose mDNS settled no longer needs its grace deadline.
     for host in list(grace_deadlines):
@@ -518,7 +526,11 @@ def _finalize_resolved_hosts(
     tasks_to_cleanup: list[asyncio.Task[list[AddrInfo]]] = []
     for host in finished_hosts:
         remaining = host_tasks[host]
-        if address_is_local(host) and any(task in mdns_tasks for task in remaining):
+        if (
+            address_is_local(host)
+            and any(task in mdns_tasks for task in remaining)
+            and not _has_ipv6(resolve_results[host])
+        ):
             grace_deadlines.setdefault(host, now + _MDNS_SETTLE_GRACE)
             preserved = {task for task in remaining if task in mdns_tasks}
             tasks_to_cleanup.extend(remaining - preserved)
@@ -546,11 +558,12 @@ async def _async_resolve_host(
     A host is resolved as soon as one of its sources (mDNS or getaddrinfo)
     returns a result; its remaining getaddrinfo tasks are cancelled
     immediately. For a ``.local`` host whose DNS answer arrives before its
-    mDNS answer, the mDNS task is kept under a bounded grace deadline
-    (``_MDNS_SETTLE_GRACE``) so its addresses (e.g. IPv6) are not discarded,
-    and cancelled if the deadline passes. The grace is a deadline on the
-    shared wait, so it neither blocks draining other hosts nor serialises
-    across hosts.
+    mDNS answer and is IPv4-only, the mDNS task is kept under a bounded grace
+    deadline (``_MDNS_SETTLE_GRACE``) so its IPv6 addresses are not discarded,
+    and cancelled if the deadline passes. If the DNS answer already includes
+    IPv6, the mDNS task is cancelled immediately — waiting could not add a
+    missing address family. The grace is a deadline on the shared wait, so it
+    neither blocks draining other hosts nor serialises across hosts.
 
     This function will resolve hosts in parallel using
     both mDNS and getaddrinfo.
@@ -601,6 +614,7 @@ async def _async_resolve_host(
                 )
                 tasks_to_cleanup = _finalize_resolved_hosts(
                     finished_hosts,
+                    resolve_results,
                     host_tasks,
                     resolve_task_to_host,
                     mdns_tasks,
