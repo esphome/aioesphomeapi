@@ -27,8 +27,9 @@ jobs:
     name: Label
     runs-on: ubuntu-latest
     if: >-
-      github.event_name != 'workflow_run'
-      || github.event.workflow_run.event == 'pull_request'
+      github.repository == 'esphome/aioesphomeapi'
+      && (github.event_name != 'workflow_run'
+      || github.event.workflow_run.event == 'pull_request')
     permissions:
       contents: read  # read the labeler configuration
       pull-requests: write  # add the labels
