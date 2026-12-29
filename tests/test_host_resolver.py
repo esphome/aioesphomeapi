@@ -1037,9 +1037,6 @@ async def test_async_resolve_host_partial_success_with_timeout():
         return []
 
     with (
-        # The working host's DNS answer waits out the mDNS grace; keep it
-        # well inside the short resolve timeout.
-        patch.object(hr, "_MDNS_SETTLE_GRACE", 0.01),
         patch(
             "aioesphomeapi.host_resolver._async_resolve_host_getaddrinfo",
             side_effect=mock_getaddrinfo,

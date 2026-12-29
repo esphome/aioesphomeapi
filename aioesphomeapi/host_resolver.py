@@ -377,12 +377,12 @@ async def _set_when_done(
 
 
 async def _wait_for_mdns_after(
-    coro: Coroutine[Any, Any, list[AddrInfo]], settled: asyncio.Event
+    coro: Coroutine[Any, Any, list[AddrInfo]], settled: asyncio.Event, grace: float
 ) -> list[AddrInfo]:
     """Await ``coro``, then give mDNS a short grace to finish first."""
     result = await coro
     with contextlib.suppress(TimeoutError):
-        async with asyncio_timeout(_MDNS_SETTLE_GRACE):
+        async with asyncio_timeout(grace):
             await settled.wait()
     return result
 
@@ -413,7 +413,10 @@ def _make_resolution_coros(
         dns = _async_resolve_host_getaddrinfo(name, port)
         if mdns_settled is None:
             return dns
-        return _wait_for_mdns_after(dns, mdns_settled)
+        # Half the timeout at most, so a short timeout cannot drop an answer held in the grace
+        return _wait_for_mdns_after(
+            dns, mdns_settled, min(_MDNS_SETTLE_GRACE, timeout / 2)
+        )
 
     _LOGGER.debug("Adding DNS resolution task for %s", host)
     coros.append(_getaddrinfo(host))
