@@ -123,7 +123,7 @@ jobs:
       - run: pytest -q -n auto --cov=aioesphomeapi --cov-report=xml --timeout=4 --tb=native --ignore=tests/benchmarks --ignore=tests/e2e tests
         name: Run tests with pytest
       - name: Upload coverage to Codecov
-        uses: codecov/codecov-action@v7.1.1
+        uses: codecov/codecov-action@v7.2.0
         env:
           CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
 
@@ -221,7 +221,7 @@ jobs:
           sudo DEBIAN_FRONTEND=noninteractive timeout -k 15 300 \
             apt-get install -y libc6-dbg
       - name: Run benchmarks
-        uses: CodSpeedHQ/action@v5.8.1
+        uses: CodSpeedHQ/action@v5.8.3
         with:
           mode: instrumentation
           token: ${{ secrets.CODSPEED_TOKEN }}

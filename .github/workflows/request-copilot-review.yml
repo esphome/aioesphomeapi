@@ -21,6 +21,7 @@ permissions: {}
 jobs:
   request:
     name: Request Copilot review
+    if: github.repository == 'esphome/aioesphomeapi'
     # yamllint disable-line rule:line-length
     uses: esphome/workflows/.github/workflows/request-copilot-review.yml@d15f17137d75eb3dd525f0d06ba531f93687bffc  # 2026.12.3
     permissions:

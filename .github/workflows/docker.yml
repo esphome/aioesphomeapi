@@ -20,6 +20,7 @@ concurrency:
 
 jobs:
   build-image:
+    if: github.repository == 'esphome/aioesphomeapi'
     runs-on: ubuntu-latest
     name: Build and push Docker image
     steps:

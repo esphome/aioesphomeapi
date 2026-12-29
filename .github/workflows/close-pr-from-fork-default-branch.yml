@@ -21,6 +21,7 @@ permissions: {}
 jobs:
   close:
     name: Close PR from fork default branch
+    if: github.repository == 'esphome/aioesphomeapi'
     # yamllint disable-line rule:line-length
     uses: esphome/workflows/.github/workflows/close-pr-from-fork-default-branch.yml@d15f17137d75eb3dd525f0d06ba531f93687bffc  # 2026.12.3
     permissions:

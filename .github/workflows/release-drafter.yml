@@ -12,6 +12,7 @@ permissions:
 
 jobs:
   update_release_draft:
+    if: github.repository == 'esphome/aioesphomeapi'
     runs-on: ubuntu-latest
     steps:
       - uses: release-drafter/release-drafter@v7.11.0
