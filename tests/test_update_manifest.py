@@ -800,6 +800,19 @@ VERSIONS = {
 }
 
 
+@pytest.mark.parametrize("version", ["3.1", "3.1.", "3.1.rc1", "3.1rc1"])
+async def test_version_without_a_patch_number(version: str) -> None:
+    """The device reads the missing number as 0."""
+    entry = {"url": "x", "sha256": "1" * 64}
+    manifest = {
+        "versions": [{"version": version, **entry}, {"version": "3.0.9", **entry}]
+    }
+    download = AsyncMock(return_value=(manifest, None, None))
+    with patch.object(update_manifest, "_download_manifest", download):
+        reply, _ = await answer_update_check(_check(max_version="3.1.0"))
+    assert reply.latest_version == version
+
+
 @pytest.mark.parametrize(
     ("max_version", "version"),
     [

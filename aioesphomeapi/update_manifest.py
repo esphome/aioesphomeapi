@@ -40,9 +40,10 @@ MAX_DOWNLOADS = 32
 MAX_ANSWERS = 64
 _MAX_WARNED = 16
 # major.minor[.patch], anything after it ignored, as the device reads a version
-# A number with more than 9 digits is no match, as int() refuses very long numbers
+# A number with more than 9 digits is no match, as int() refuses very long numbers, and neither is a patch with a
+# space or sign, which the device would read
 _VERSION = re.compile(
-    r"(\d{1,9})\.(\d{1,9})(?!\d)(?:\.(\d{1,9})(?!\d)|(?!\.))", re.ASCII
+    r"(\d{1,9})\.(\d{1,9})(?!\d)(?:\.(\d{1,9})(?!\d)|(?!\.[\d\s+-]))", re.ASCII
 )
 _SHA256 = re.compile(r"[0-9a-fA-F]{64}")
 
