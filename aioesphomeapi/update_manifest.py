@@ -40,8 +40,11 @@ MAX_DOWNLOADS = 32
 MAX_ANSWERS = 64
 _MAX_WARNED = 16
 # major.minor[.patch], anything after it ignored, as the device reads a version
-# At most 9 digits each, as int() refuses very long numbers
-_VERSION = re.compile(r"(\d{1,9})\.(\d{1,9})(?:\.(\d{1,9}))?", re.ASCII)
+# A number with more than 9 digits is no match, as int() refuses very long numbers
+_VERSION = re.compile(
+    r"(\d{1,9})\.(\d{1,9})(?!\d)(?:\.(\d{1,9})(?!\d)|(?!\.\d))", re.ASCII
+)
+_SHA256 = re.compile(r"[0-9a-fA-F]{64}")
 
 
 class _Build(NamedTuple):
@@ -54,6 +57,7 @@ class _Build(NamedTuple):
 class _Version(NamedTuple):
     order: tuple[int, int, int]
     version: str
+    installable: bool
 
 
 @dataclass(slots=True)
@@ -310,6 +314,16 @@ def _answer_from_versions(
             safe_label_str(request.max_version, _MAX_LOG_LEN),
         )
         return None
+    # The device picks the same entry and refuses to install it, so an older one is no answer
+    if not best.installable:
+        _log_failure(
+            url,
+            "entry",
+            "Update manifest %s has no url or no valid sha256 for version %s",
+            url_for_log(url),
+            safe_label_str(best.version, _MAX_LOG_LEN),
+        )
+        return None
     reply = UpdateCheckResultRequest(
         key=request.key,
         device_id=request.device_id,
@@ -436,18 +450,18 @@ def _version_order(version: str) -> tuple[int, int, int] | None:
 
 
 def _versions_from_manifest(manifest: Any) -> list[_Version]:
-    """Return the entries of a list of versions that the device could install."""
+    """Return the entries of a list of versions that the device considers."""
     if not isinstance(manifest, dict) or not isinstance(
         versions := manifest.get("versions"), list
     ):
         return []
     return [
-        _Version(order, version)
+        _Version(order, version, bool(url and _SHA256.fullmatch(sha256)))
         for entry in versions
         if isinstance(entry, dict)
         and _is_text(version := entry.get("version"))
-        and _is_text(entry.get("url"))
-        and _is_text(entry.get("sha256"))
+        and _is_text(url := entry.get("url"))
+        and _is_text(sha256 := entry.get("sha256"))
         and (order := _version_order(version)) is not None
     ]
 
