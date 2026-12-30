@@ -42,7 +42,7 @@ _MAX_WARNED = 16
 # major.minor[.patch], anything after it ignored, as the device reads a version
 # A number with more than 9 digits is no match, as int() refuses very long numbers
 _VERSION = re.compile(
-    r"(\d{1,9})\.(\d{1,9})(?!\d)(?:\.(\d{1,9})(?!\d)|(?!\.\d))", re.ASCII
+    r"(\d{1,9})\.(\d{1,9})(?!\d)(?:\.(\d{1,9})(?!\d)|(?!\.))", re.ASCII
 )
 _SHA256 = re.compile(r"[0-9a-fA-F]{64}")
 
@@ -483,7 +483,12 @@ def _parse_manifest(
     builds = _builds_from_manifest(manifest, bad)
     _log_bad_fields(url, bad)
     return _CachedManifest(
-        version, name if _is_text(name) else None, builds, etag, last_modified
+        version,
+        name if _is_text(name) else None,
+        builds,
+        etag,
+        last_modified,
+        _versions_from_manifest(manifest),
     )
 
 

@@ -793,6 +793,8 @@ VERSIONS = {
         {"version": f"{'9' * 5000}.0", "url": "x", "sha256": "00"},
         {"version": "3.0.0000000099", "url": "x", "sha256": "00"},
         {"version": "3.0000000001", "url": "x", "sha256": "00"},
+        {"version": "3.0.+1", "url": "x", "sha256": "00"},
+        {"version": "3.0. 1", "url": "x", "sha256": "00"},
         "3.0.12",
     ]
 }
@@ -808,8 +810,11 @@ VERSIONS = {
         ("3.0.9-rc1", "3.0.9"),
     ],
 )
-async def test_newest_usable_version(max_version: str, version: str) -> None:
-    download = AsyncMock(return_value=(VERSIONS, None, None))
+@pytest.mark.parametrize("manifest", [VERSIONS, MANIFEST | VERSIONS])
+async def test_newest_usable_version(
+    max_version: str, version: str, manifest: dict[str, Any]
+) -> None:
+    download = AsyncMock(return_value=(manifest, None, None))
     with patch.object(update_manifest, "_download_manifest", download):
         assert await answer_update_check(_check(max_version=max_version)) == (
             _answer(
@@ -827,6 +832,10 @@ async def test_newest_usable_version(max_version: str, version: str) -> None:
     ("max_version", "manifest"),
     [
         ("3.0.8", VERSIONS),
+        (
+            "3.0.0",
+            {"versions": [{"version": "3.0.+1", "url": "x", "sha256": "1" * 64}]},
+        ),
         ("unknown", VERSIONS),
         ("3.1.0", MANIFEST),
         ("3.1.0", {"versions": {}}),
