@@ -768,3 +768,117 @@ async def test_not_modified_but_no_longer_to_be_stored() -> None:
     assert reply is not None
     assert reply.latest_version == "2.0.0"
     assert url not in update_manifest._manifest_cache
+
+
+def _listed(version: str, url: str = "x", sha256: str = "1" * 64) -> dict[str, str]:
+    return {"version": version, "url": url, "sha256": sha256}
+
+
+VERSIONS = {
+    "versions": [
+        _listed("3.0.9"),
+        _listed("3.1.0"),
+        _listed("3.0.10"),
+        # Skipped, as the device skips them
+        {"version": "3.0.11", "url": "https://example.invalid/11.bin"},
+        _listed("next"),
+        _listed(f"{'9' * 5000}.0"),
+        _listed("3.0.0000000099"),
+        _listed("3.0000000001"),
+        _listed("3.0.+1"),
+        _listed("3.0. 1"),
+        "3.0.12",
+    ]
+}
+
+
+async def _answer_from(
+    manifest: Any, max_version: str = "3.1.0"
+) -> tuple[UpdateCheckResultRequest | None, str]:
+    download = AsyncMock(return_value=(manifest, None, None))
+    with patch.object(update_manifest, "_download_manifest", download):
+        return await answer_update_check(_check(max_version=max_version))
+
+
+@pytest.mark.parametrize(
+    ("listed", "expected"),
+    [
+        # The device reads a missing patch number as 0
+        (["3.1", "3.0.9"], "3.1"),
+        (["3.1.", "3.0.9"], "3.1."),
+        (["3.1.rc1", "3.0.9"], "3.1.rc1"),
+        (["3.1rc1", "3.0.9"], "3.1rc1"),
+        # The suffix is not compared, and the device keeps the first of equal versions
+        (["3.1.0-b", "3.1.0-a", "3.1.0"], "3.1.0-b"),
+    ],
+)
+async def test_versions_are_compared_as_on_the_device(
+    listed: list[str], expected: str
+) -> None:
+    reply, _ = await _answer_from({"versions": [_listed(v) for v in listed]})
+    assert reply is not None
+    assert reply.latest_version == expected
+
+
+async def test_ignored_versions_are_logged(caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level("DEBUG", logger=update_manifest.__name__)
+    await _answer_from(VERSIONS)
+    assert "ignored 8 of 11 versions" in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("max_version", "version"),
+    [
+        ("3.1.0", "3.1.0"),
+        ("4.0", "3.1.0"),
+        ("3.0.99", "3.0.10"),
+        ("3.0.9", "3.0.9"),
+        ("3.0.9-rc1", "3.0.9"),
+    ],
+)
+@pytest.mark.parametrize("manifest", [VERSIONS, MANIFEST | VERSIONS])
+async def test_newest_usable_version(
+    max_version: str, version: str, manifest: dict[str, Any]
+) -> None:
+    assert await _answer_from(manifest, max_version) == (
+        _answer(
+            latest_version=version,
+            title="",
+            release_url="",
+            release_summary="",
+            firmware_path="",
+        ),
+        "",
+    )
+
+
+@pytest.mark.parametrize(
+    ("max_version", "manifest"),
+    [
+        ("3.0.8", VERSIONS),
+        ("3.0.0", {"versions": [_listed("3.0.+1")]}),
+        ("unknown", VERSIONS),
+        ("3.1.0", MANIFEST),
+        ("3.1.0", {"versions": {}}),
+        ("3.1.0", []),
+        # Not sent by a device that reads builds
+        ("", VERSIONS),
+        ("3.1.0", {"versions": [_listed(f"3.1.0-{'x' * 9000}")]}),
+    ],
+)
+async def test_no_usable_version(max_version: str, manifest: Any) -> None:
+    assert await _answer_from(manifest, max_version) == NO_ANSWER
+
+
+@pytest.mark.parametrize(
+    "newest",
+    [
+        _listed("3.1.0", url=""),
+        _listed("3.1.0", sha256=""),
+        _listed("3.1.0", sha256="1" * 63),
+        _listed("3.1.0", sha256="g" * 64),
+    ],
+)
+async def test_newest_version_not_installable(newest: dict[str, str]) -> None:
+    """The device picks this entry and refuses it, so an older one is not offered."""
+    assert await _answer_from({"versions": [newest, _listed("3.0.9")]}) == NO_ANSWER
