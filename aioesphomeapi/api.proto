@@ -2664,7 +2664,6 @@ message EventResponse {
   uint32 device_id = 3 [(field_ifdef) = "USE_DEVICES"];
 }
 
-// Experimental IDs 165-167; not compatible with upstream allocations.
 message ListEntitiesHumidifierResponse {
   option (id) = 167;
   option (base_class) = "InfoResponseProtoMessage";
@@ -2673,14 +2672,13 @@ message ListEntitiesHumidifierResponse {
   string object_id = 1 [deprecated=true];
   fixed32 key = 2 [(force) = true];
   string name = 3 [(max_data_length) = 120, (force) = true, (progmem) = true];
-  reserved 4;
   string icon = 5 [(field_ifdef) = "USE_ENTITY_ICON", (max_data_length) = 63, (progmem) = true];
   bool disabled_by_default = 6;
   EntityCategory entity_category = 7;
   string device_class = 8 [(max_data_length) = 47, (progmem) = true];
   float min_humidity = 9;
   float max_humidity = 10;
-  repeated string supported_modes = 11;
+  repeated string supported_modes = 11 [(container_pointer_no_template) = "ConstVector<const char *, true>"];
   uint32 device_id = 12 [(field_ifdef) = "USE_DEVICES"];
   float humidity_step = 13;
 }

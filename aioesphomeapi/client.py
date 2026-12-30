@@ -2261,6 +2261,11 @@ class APIClient(APIClientBase):
         mode: str | None = None,
         device_id: int = 0,
     ) -> None:
+        """Send a humidifier command.
+
+        ``None`` leaves the corresponding field unchanged; ``False``, ``0.0``
+        and ``""`` are sent explicitly.
+        """
         req = HumidifierCommandRequest(key=key, device_id=device_id)
         if on is not None:
             req.has_state = True
