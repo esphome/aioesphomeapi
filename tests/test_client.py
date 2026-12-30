@@ -770,6 +770,7 @@ async def test_update_check_request_answered(
             latest_version="2.0.0",
             title="Device",
             release_summary="notes" if want_summary else "",
+            firmware_path="fw.bin",
         )
     )
 

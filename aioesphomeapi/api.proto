@@ -472,7 +472,8 @@ message DeviceWizardRequest {
 //
 //   {"version": 1,
 //    "pages": [{"title": "...", "description": "...",
-//      "entities": [{"key": 123, "device_id": 456, "description": "...", "role": "..."}],
+//      "entities": [{"key": 123, "platform": "sensor", "device_id": 456,
+//                    "description": "...", "role": "..."}],
 //      "inputs": [{"key": 789, "description": "...", "multiple": true, "max_length": 1023,
 //        "entity_filters": [{"integration": "...", "domain": ["..."],
 //                            "device_class": ["..."], "supported_features": ["..."]}]}]}]}
@@ -485,6 +486,10 @@ message DeviceWizardRequest {
 // An entity is an entity of this device that the page shows to the user (for example to
 // turn it on or off). Its key is the key ListEntitiesResponse sends for it. Its
 // device_id is the device_id ListEntitiesResponse sends, and is left out when that is 0.
+// Its platform is the platform of the entity (sensor, switch and so on; date, time or
+// datetime for a datetime entity). A key is only unique within its platform and device, so
+// a client matches an entity by platform, device_id and key together. A client that does
+// not know platform ignores it, so the version stays 1.
 // Its role, when set, is a stable name that the device's firmware gives the entity
 // (always <component>.<name>), so a client can recognise it. It is fixed when the firmware
 // is built, by the component or by the device's configuration, and no two entities of a
@@ -1864,7 +1869,7 @@ message ListEntitiesMediaPlayerResponse {
   // Deprecated in ESPHome 2026.9.0; use feature_flags instead.
   bool supports_pause = 8 [deprecated = true];
 
-  repeated MediaPlayerSupportedFormat supported_formats = 9;
+  repeated MediaPlayerSupportedFormat supported_formats = 9 [(fixed_vector) = true];
 
   uint32 device_id = 10 [(field_ifdef) = "USE_DEVICES"];
 
@@ -2246,6 +2251,7 @@ message BluetoothScannerSetModeRequest {
 enum VoiceAssistantSubscribeFlag {
   VOICE_ASSISTANT_SUBSCRIBE_NONE = 0;
   VOICE_ASSISTANT_SUBSCRIBE_API_AUDIO = 1;
+  // Not 2 or 4: aioesphomeapi sends API audio as 1 << 2
   VOICE_ASSISTANT_SUBSCRIBE_WAKE_WORD_AUDIO = 8;
 }
 
@@ -2327,7 +2333,7 @@ message VoiceAssistantEventResponse {
   option (ifdef) = "USE_VOICE_ASSISTANT";
 
   VoiceAssistantEvent event_type = 1;
-  repeated VoiceAssistantEventData data = 2;
+  repeated VoiceAssistantEventData data = 2 [(fixed_vector) = true];
 }
 
 message VoiceAssistantAudio {
@@ -2382,13 +2388,13 @@ message VoiceAssistantAnnounceFinished {
 message VoiceAssistantWakeWord {
   string id = 1;
   string wake_word = 2;
-  repeated string trained_languages = 3;
+  repeated string trained_languages = 3 [(container_pointer) = "std::vector"];
 }
 
 message VoiceAssistantExternalWakeWord {
   string id = 1;
   string wake_word = 2;
-  repeated string trained_languages = 3;
+  repeated string trained_languages = 3 [(fixed_vector) = true];
   string model_type = 4;
   uint32 model_size = 5;
   string model_hash = 6;
@@ -2400,7 +2406,7 @@ message VoiceAssistantConfigurationRequest {
   option (source) = SOURCE_CLIENT;
   option (ifdef) = "USE_VOICE_ASSISTANT";
 
-  repeated VoiceAssistantExternalWakeWord external_wake_words = 1;
+  repeated VoiceAssistantExternalWakeWord external_wake_words = 1 [(fixed_vector) = true];
 }
 
 message VoiceAssistantConfigurationResponse {
@@ -2408,7 +2414,7 @@ message VoiceAssistantConfigurationResponse {
   option (source) = SOURCE_SERVER;
   option (ifdef) = "USE_VOICE_ASSISTANT";
 
-  repeated VoiceAssistantWakeWord available_wake_words = 1;
+  repeated VoiceAssistantWakeWord available_wake_words = 1 [(fixed_vector) = true];
   repeated string active_wake_words = 2 [(container_pointer) = "std::vector"];
   uint32 max_active_wake_words = 3;
 }
@@ -2418,7 +2424,7 @@ message VoiceAssistantSetConfiguration {
   option (source) = SOURCE_CLIENT;
   option (ifdef) = "USE_VOICE_ASSISTANT";
 
-  repeated string active_wake_words = 1;
+  repeated string active_wake_words = 1 [(fixed_vector) = true];
 }
 
 // ==================== ALARM CONTROL PANEL ====================
@@ -2875,14 +2881,19 @@ message UpdateCheckRequest {
 
   fixed32 key = 1 [(force) = true];
   string manifest_url = 2;
-  string chip_family = 3 [(progmem) = true];
+  string chip_family = 3 [(progmem) = true, (force) = true, (max_data_length) = 15];
   bool want_summary = 4;
   uint32 device_id = 5 [(field_ifdef) = "USE_DEVICES"];
   // Echoed in the answer, which the device takes only for its latest request
   uint32 request_id = 6;
+  // Set for a manifest that lists "versions" instead of "builds": the client answers with the newest version that is
+  // not above this one, or empty when that entry has no url or no valid sha256. Versions are compared as the numbers
+  // major.minor[.patch], anything after them is ignored, and the first of equal ones wins. chip_family is not used then.
+  string max_version = 7 [(field_ifdef) = "USE_UPDATE_CLIENT_CHECK_MAX_VERSION"];
 }
 
 // The manifest fields of the build for chip_family, shown as is: an install fetches the manifest on the device.
+// With max_version set in the request, only latest_version is sent.
 // An empty latest_version means the client could not check.
 message UpdateCheckResultRequest {
   option (id) = 166;
@@ -2898,6 +2909,9 @@ message UpdateCheckResultRequest {
   string release_summary = 5;
   uint32 device_id = 6 [(field_ifdef) = "USE_DEVICES"];
   uint32 request_id = 7;
+  // ota.path of the build, as in the manifest; the device resolves it against the manifest URL. Only shown: an
+  // install fetches the manifest on the device.
+  string firmware_path = 8;
 }
 
 // ==================== Z-WAVE ====================

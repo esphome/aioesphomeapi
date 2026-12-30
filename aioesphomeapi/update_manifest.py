@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from functools import cache, partial
 import json
 import logging
+import re
 import threading
 from typing import TYPE_CHECKING, Any, NamedTuple, TypeGuard
 from urllib.parse import urlsplit, urlunsplit
@@ -38,6 +39,13 @@ MAX_PENDING_CHECKS = 32
 MAX_DOWNLOADS = 32
 MAX_ANSWERS = 64
 _MAX_WARNED = 16
+# major.minor[.patch], anything after it ignored, as the device reads a version
+# A number with more than 9 digits is no match, as int() refuses very long numbers, and neither is a patch with a
+# space or sign, which the device would read
+_VERSION = re.compile(
+    r"(\d{1,9})\.(\d{1,9})(?!\d)(?:\.(\d{1,9})(?!\d)|(?!\.[\d\s+-]))", re.ASCII
+)
+_SHA256 = re.compile(r"[0-9a-fA-F]{64}")
 
 
 class _Build(NamedTuple):
@@ -47,6 +55,12 @@ class _Build(NamedTuple):
     summary: str
 
 
+class _Version(NamedTuple):
+    order: tuple[int, int, int]
+    version: str
+    installable: bool
+
+
 @dataclass(slots=True)
 class _CachedManifest:
     version: str  # "" for a manifest that is not valid
@@ -54,6 +68,7 @@ class _CachedManifest:
     builds: dict[str, _Build]  # chipFamily -> the build the device installs
     etag: str | None
     last_modified: str | None
+    versions: list[_Version]  # usable entries of a manifest that lists versions
     warned: set[str] = field(default_factory=set)  # chip families already logged
     size_warned: bool = False  # a reply too large for the device already logged
 
@@ -215,6 +230,35 @@ async def answer_update_check(
     # Shielded: the download is shared with other checks of the same URL
     if (manifest := await asyncio.shield(download)) is None:
         return None, ""
+    if request.max_version:
+        return _answer_from_versions(request, manifest), ""
+    return _answer_from_builds(request, manifest)
+
+
+def _reply(
+    request: UpdateCheckRequest, manifest: _CachedManifest, **fields: str
+) -> UpdateCheckResultRequest | None:
+    """Return a reply with these fields, or None when it is too large for the device."""
+    reply = UpdateCheckResultRequest(
+        key=request.key,
+        device_id=request.device_id,
+        request_id=request.request_id,
+        **fields,
+    )
+    if reply.ByteSize() > MAX_REPLY_BYTES:
+        manifest.log_too_large(
+            "Update manifest %s has fields too long for the device",
+            request.manifest_url,
+        )
+        return None
+    return reply
+
+
+def _answer_from_builds(
+    request: UpdateCheckRequest, manifest: _CachedManifest
+) -> tuple[UpdateCheckResultRequest | None, str]:
+    """Return the reply for the device's chip and the release notes of that build."""
+    url = request.manifest_url
     if not manifest.version:
         _log_failure(
             url,
@@ -241,19 +285,16 @@ async def answer_update_check(
         )
         return None, ""
     _clear_failures(url)
-    reply = UpdateCheckResultRequest(
-        key=request.key,
-        device_id=request.device_id,
-        request_id=request.request_id,
+    # The fields first, so a reply too large without the notes is not blamed on them
+    reply = _reply(
+        request,
+        manifest,
         latest_version=manifest.version,
         title=manifest.name,
         release_url=build.release_url,
+        firmware_path=build.path,
     )
-    # The fields first, so a reply too large without the notes is not blamed on them
-    if reply.ByteSize() > MAX_REPLY_BYTES:
-        manifest.log_too_large(
-            "Update manifest %s has fields too long for the device", url
-        )
+    if reply is None:
         return None, ""
     if request.want_summary:
         reply.release_summary = build.summary
@@ -264,6 +305,42 @@ async def answer_update_check(
             )
             return None, ""
     return reply, build.summary
+
+
+def _answer_from_versions(
+    request: UpdateCheckRequest, manifest: _CachedManifest
+) -> UpdateCheckResultRequest | None:
+    """Return the newest listed version the device can use, or None when there is none."""
+    url = request.manifest_url
+    max_order = _version_order(request.max_version)
+    # The first of equal versions, as the device picks it
+    best = max(
+        (v for v in manifest.versions if max_order and v.order <= max_order),
+        key=lambda v: v.order,
+        default=None,
+    )
+    if best is None:
+        _log_failure(
+            url,
+            "versions",
+            "Update manifest %s lists no version up to %s",
+            url_for_log(url),
+            safe_label_str(request.max_version, _MAX_LOG_LEN),
+        )
+        return None
+    # The device picks the same entry and refuses to install it, so an older one is no answer
+    if not best.installable:
+        _log_failure(
+            url,
+            "entry",
+            "Update manifest %s has no url or no valid sha256 for version %s",
+            url_for_log(url),
+            safe_label_str(best.version, _MAX_LOG_LEN),
+        )
+        return None
+    if (reply := _reply(request, manifest, latest_version=best.version)) is not None:
+        _clear_failures(url)
+    return reply
 
 
 async def _download_manifest(
@@ -369,22 +446,60 @@ def _builds_from_manifest(manifest: dict[str, Any], bad: set[str]) -> dict[str, 
     return chosen
 
 
+def _version_order(version: str) -> tuple[int, int, int] | None:
+    if (match := _VERSION.match(version)) is None:
+        return None
+    major, minor, patch = match.groups(default="0")
+    return int(major), int(minor), int(patch)
+
+
+def _versions_from_manifest(url: str, manifest: Any) -> list[_Version]:
+    """Return the entries of a list of versions that the device considers."""
+    if not isinstance(manifest, dict) or not isinstance(
+        versions := manifest.get("versions"), list
+    ):
+        return []
+    usable = [
+        _Version(order, version, bool(file_url and _SHA256.fullmatch(sha256)))
+        for entry in versions
+        if isinstance(entry, dict)
+        and _is_text(version := entry.get("version"))
+        and _is_text(file_url := entry.get("url"))
+        and _is_text(sha256 := entry.get("sha256"))
+        and (order := _version_order(version)) is not None
+    ]
+    if ignored := len(versions) - len(usable):
+        _LOGGER.debug(
+            "Update manifest %s: ignored %d of %d versions with missing or bad fields",
+            url_for_log(url),
+            ignored,
+            len(versions),
+        )
+    return usable
+
+
 def _parse_manifest(
     url: str, manifest: Any, etag: str | None, last_modified: str | None
 ) -> _CachedManifest:
+    versions = _versions_from_manifest(url, manifest)
     # Kept even when not valid, so an unchanged one is a 304 and not downloaded again
     if (
         not isinstance(manifest, dict)
         or not isinstance(manifest.get("builds"), list)
         or not _is_text(version := manifest.get("version"))
     ):
-        return _CachedManifest("", None, {}, etag, last_modified)
+        return _CachedManifest("", None, {}, etag, last_modified, versions)
     name = manifest.get("name")
     bad: set[str] = set()
     builds = _builds_from_manifest(manifest, bad)
     _log_bad_fields(url, bad)
     return _CachedManifest(
-        version, name if _is_text(name) else None, builds, etag, last_modified
+        version,
+        name if _is_text(name) else None,
+        builds,
+        etag,
+        last_modified,
+        versions,
     )
 
 
