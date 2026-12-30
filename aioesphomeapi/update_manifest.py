@@ -450,21 +450,29 @@ def _version_order(version: str) -> tuple[int, int, int] | None:
     return int(major), int(minor), int(patch)
 
 
-def _versions_from_manifest(manifest: Any) -> list[_Version]:
+def _versions_from_manifest(url: str, manifest: Any) -> list[_Version]:
     """Return the entries of a list of versions that the device considers."""
     if not isinstance(manifest, dict) or not isinstance(
         versions := manifest.get("versions"), list
     ):
         return []
-    return [
-        _Version(order, version, bool(url and _SHA256.fullmatch(sha256)))
+    usable = [
+        _Version(order, version, bool(file_url and _SHA256.fullmatch(sha256)))
         for entry in versions
         if isinstance(entry, dict)
         and _is_text(version := entry.get("version"))
-        and _is_text(url := entry.get("url"))
+        and _is_text(file_url := entry.get("url"))
         and _is_text(sha256 := entry.get("sha256"))
         and (order := _version_order(version)) is not None
     ]
+    if ignored := len(versions) - len(usable):
+        _LOGGER.debug(
+            "Update manifest %s: ignored %d of %d versions with missing or bad fields",
+            url_for_log(url),
+            ignored,
+            len(versions),
+        )
+    return usable
 
 
 def _parse_manifest(
@@ -477,7 +485,7 @@ def _parse_manifest(
         or not _is_text(version := manifest.get("version"))
     ):
         return _CachedManifest(
-            "", None, {}, etag, last_modified, _versions_from_manifest(manifest)
+            "", None, {}, etag, last_modified, _versions_from_manifest(url, manifest)
         )
     name = manifest.get("name")
     bad: set[str] = set()
@@ -489,7 +497,7 @@ def _parse_manifest(
         builds,
         etag,
         last_modified,
-        _versions_from_manifest(manifest),
+        _versions_from_manifest(url, manifest),
     )
 
 

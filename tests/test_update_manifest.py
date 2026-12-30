@@ -813,6 +813,14 @@ async def test_version_without_a_patch_number(version: str) -> None:
     assert reply.latest_version == version
 
 
+async def test_ignored_versions_are_logged(caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level("DEBUG", logger=update_manifest.__name__)
+    download = AsyncMock(return_value=(VERSIONS, None, None))
+    with patch.object(update_manifest, "_download_manifest", download):
+        await answer_update_check(_check(max_version="3.1.0"))
+    assert "ignored 8 of 11 versions" in caplog.text
+
+
 @pytest.mark.parametrize(
     ("max_version", "version"),
     [
