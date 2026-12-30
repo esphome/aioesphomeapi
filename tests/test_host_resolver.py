@@ -1207,6 +1207,39 @@ async def test_resolve_host_local_keeps_dns_answer_when_timeout_ends_grace(
     assert ret == [IPV4_ADDR_INFO]
 
 
+async def test_resolve_host_local_keeps_held_dns_answer_when_other_dns_fails() -> None:
+    """A held DNS answer is kept when mDNS answers just after the other DNS fails.
+
+    The resolver wakes for the failed lookup and drains the finished mDNS
+    task before the waiting DNS wrapper resumes, so the wrapper is cancelled.
+    """
+    local_failed = asyncio.Event()
+
+    async def _dns(host: str, port: int) -> list[AddrInfo]:
+        if host == "example":
+            return [IPV4_ADDR_INFO]
+        await asyncio.sleep(0)
+        local_failed.set()
+        msg = "Name or service not known"
+        raise ResolveAPIError(msg)
+
+    async def _mdns(*args: Any, **kwargs: Any) -> list[AddrInfo]:
+        await local_failed.wait()
+        # Finish after the resolver is woken for the failure, but before it runs
+        await asyncio.sleep(0)
+        return [IPV6_ADDR_INFO]
+
+    with (
+        patch.object(hr, "_MDNS_SETTLE_GRACE", 10.0),
+        patch.object(hr, "_async_resolve_host_getaddrinfo", side_effect=_dns),
+        patch.object(hr, "_async_resolve_short_host_zeroconf", side_effect=_mdns),
+    ):
+        async with asyncio.timeout(1.0):
+            ret = await hr.async_resolve_host(["example.local"], 6052, timeout=30.0)
+
+    assert ret == [IPV6_ADDR_INFO, IPV4_ADDR_INFO]
+
+
 async def test_resolve_host_bare_name_does_not_wait_for_mdns(
     mock_getaddrinfo: list[tuple[int, int, int, str, tuple[str, int]]],
 ) -> None:

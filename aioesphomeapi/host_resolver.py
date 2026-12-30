@@ -494,9 +494,12 @@ def _keep_held_answers(
     held: defaultdict[str, list[AddrInfo]],
     resolve_results: defaultdict[str, list[AddrInfo]],
 ) -> None:
-    """Keep DNS answers that were still waiting for mDNS when we stopped."""
+    """Keep DNS answers that were still waiting for mDNS when we stopped.
+
+    They go after any results already stored; finalizing removes duplicates.
+    """
     for host, addrs in held.items():
-        if addrs and not resolve_results.get(host):
+        if addrs:
             resolve_results[host].extend(addrs)
 
 
