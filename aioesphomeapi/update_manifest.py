@@ -40,7 +40,8 @@ MAX_DOWNLOADS = 32
 MAX_ANSWERS = 64
 _MAX_WARNED = 16
 # major.minor[.patch], anything after it ignored, as the device reads a version
-_VERSION = re.compile(r"(\d+)\.(\d+)(?:\.(\d+))?", re.ASCII)
+# At most 9 digits each, as int() refuses very long numbers
+_VERSION = re.compile(r"(\d{1,9})\.(\d{1,9})(?:\.(\d{1,9}))?", re.ASCII)
 
 
 class _Build(NamedTuple):
@@ -53,7 +54,6 @@ class _Build(NamedTuple):
 class _Version(NamedTuple):
     order: tuple[int, int, int]
     version: str
-    url: str
 
 
 @dataclass(slots=True)
@@ -63,7 +63,9 @@ class _CachedManifest:
     builds: dict[str, _Build]  # chipFamily -> the build the device installs
     etag: str | None
     last_modified: str | None
-    versions: list[_Version] = field(default_factory=list)  # of a list of versions
+    versions: list[_Version] = field(
+        default_factory=list
+    )  # usable entries of a manifest that lists versions
     warned: set[str] = field(default_factory=set)  # chip families already logged
     size_warned: bool = False  # a reply too large for the device already logged
 
@@ -293,12 +295,13 @@ def _answer_from_versions(
     """Return the newest listed version the device can use, or None when there is none."""
     url = request.manifest_url
     max_order = _version_order(request.max_version)
-    usable = [
-        version
-        for version in manifest.versions
-        if max_order is not None and version.order <= max_order
-    ]
-    if not usable:
+    # The first of equal versions, as the device picks it
+    best = max(
+        (v for v in manifest.versions if max_order and v.order <= max_order),
+        key=lambda v: v.order,
+        default=None,
+    )
+    if best is None:
         _log_failure(
             url,
             "versions",
@@ -307,14 +310,11 @@ def _answer_from_versions(
             safe_label_str(request.max_version, _MAX_LOG_LEN),
         )
         return None
-    # The first of equal versions, as the device picks it
-    best = max(usable, key=lambda version: version.order)
     reply = UpdateCheckResultRequest(
         key=request.key,
         device_id=request.device_id,
         request_id=request.request_id,
         latest_version=best.version,
-        firmware_path=best.url,
     )
     if reply.ByteSize() > MAX_REPLY_BYTES:
         manifest.log_too_large(
@@ -432,22 +432,21 @@ def _version_order(version: str) -> tuple[int, int, int] | None:
     if (match := _VERSION.match(version)) is None:
         return None
     major, minor, patch = match.groups(default="0")
-    # Longer numbers are not versions, and int() refuses very long ones
-    if max(len(major), len(minor), len(patch)) > 9:
-        return None
     return int(major), int(minor), int(patch)
 
 
-def _versions_from_manifest(versions: Any) -> list[_Version]:
+def _versions_from_manifest(manifest: Any) -> list[_Version]:
     """Return the entries of a list of versions that the device could install."""
-    if not isinstance(versions, list):
+    if not isinstance(manifest, dict) or not isinstance(
+        versions := manifest.get("versions"), list
+    ):
         return []
     return [
-        _Version(order, version, url)
+        _Version(order, version)
         for entry in versions
         if isinstance(entry, dict)
         and _is_text(version := entry.get("version"))
-        and _is_text(url := entry.get("url"))
+        and _is_text(entry.get("url"))
         and _is_text(entry.get("sha256"))
         and (order := _version_order(version)) is not None
     ]
@@ -462,12 +461,9 @@ def _parse_manifest(
         or not isinstance(manifest.get("builds"), list)
         or not _is_text(version := manifest.get("version"))
     ):
-        versions = (
-            _versions_from_manifest(manifest.get("versions"))
-            if isinstance(manifest, dict)
-            else []
+        return _CachedManifest(
+            "", None, {}, etag, last_modified, _versions_from_manifest(manifest)
         )
-        return _CachedManifest("", None, {}, etag, last_modified, versions)
     name = manifest.get("name")
     bad: set[str] = set()
     builds = _builds_from_manifest(manifest, bad)

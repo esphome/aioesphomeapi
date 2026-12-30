@@ -785,15 +785,15 @@ VERSIONS = {
 
 
 @pytest.mark.parametrize(
-    ("max_version", "version", "path"),
+    ("max_version", "version"),
     [
-        ("3.1.0", "3.1.0", "https://example.invalid/10.bin"),
-        ("4.0", "3.1.0", "https://example.invalid/10.bin"),
-        ("3.0.99", "3.0.10", "https://example.invalid/010.bin"),
-        ("3.0.9", "3.0.9", "https://example.invalid/9.bin"),
+        ("3.1.0", "3.1.0"),
+        ("4.0", "3.1.0"),
+        ("3.0.99", "3.0.10"),
+        ("3.0.9", "3.0.9"),
     ],
 )
-async def test_newest_usable_version(max_version: str, version: str, path: str) -> None:
+async def test_newest_usable_version(max_version: str, version: str) -> None:
     download = AsyncMock(return_value=(VERSIONS, None, None))
     with patch.object(update_manifest, "_download_manifest", download):
         assert await answer_update_check(_check(max_version=max_version)) == (
@@ -802,7 +802,7 @@ async def test_newest_usable_version(max_version: str, version: str, path: str) 
                 title="",
                 release_url="",
                 release_summary="",
-                firmware_path=path,
+                firmware_path="",
             ),
             "",
         )
@@ -820,7 +820,11 @@ async def test_newest_usable_version(max_version: str, version: str, path: str) 
         ("", VERSIONS),
         (
             "3.1.0",
-            {"versions": [{"version": "3.1.0", "url": "x" * 9000, "sha256": "10"}]},
+            {
+                "versions": [
+                    {"version": f"3.1.0-{'x' * 9000}", "url": "x", "sha256": "1"}
+                ]
+            },
         ),
     ],
 )
