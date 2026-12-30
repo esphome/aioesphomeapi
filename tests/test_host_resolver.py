@@ -872,6 +872,8 @@ async def test_async_resolve_host_parent_cancel_during_sibling_cleanup():
     cancellation, but it is not a strict before/after regression test.
     """
     success_event = asyncio.Event()
+    cleanup_started = asyncio.Event()
+    cleanup_interrupted = asyncio.Event()
     cleanup_block = asyncio.Event()
 
     async def fast_succeed(host: str, port: int):
@@ -892,10 +894,17 @@ async def test_async_resolve_host_parent_cancel_during_sibling_cleanup():
         try:
             await asyncio.Event().wait()
         finally:
-            await cleanup_block.wait()
+            cleanup_started.set()
+            try:
+                await cleanup_block.wait()
+            except asyncio.CancelledError:
+                cleanup_interrupted.set()
+                raise
         return []
 
     with (
+        # No grace, so the DNS answer ends the wait and the sibling is cancelled
+        patch.object(hr, "_MDNS_SETTLE_GRACE", 0),
         patch(
             "aioesphomeapi.host_resolver._async_resolve_host_getaddrinfo",
             side_effect=fast_succeed,
@@ -915,8 +924,7 @@ async def test_async_resolve_host_parent_cancel_during_sibling_cleanup():
         # cancel the slow zeroconf sibling and await it inside the
         # ``while resolve_task_to_host:`` loop.
         success_event.set()
-        await asyncio.sleep(0)
-        await asyncio.sleep(0)
+        await cleanup_started.wait()
         # Cancel the parent task while it is parked on the gather of
         # the still-cleaning-up sibling, then unblock the sibling so it
         # can finish.
@@ -925,6 +933,8 @@ async def test_async_resolve_host_parent_cancel_during_sibling_cleanup():
         with pytest.raises(asyncio.CancelledError):
             await task
         assert task.cancelled()
+        # The gather passed the parent's cancellation on to the sibling
+        assert cleanup_interrupted.is_set()
 
 
 @pytest.mark.asyncio
