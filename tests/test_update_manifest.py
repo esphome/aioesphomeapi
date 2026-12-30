@@ -770,54 +770,59 @@ async def test_not_modified_but_no_longer_to_be_stored() -> None:
     assert url not in update_manifest._manifest_cache
 
 
+def _listed(version: str, url: str = "x", sha256: str = "1" * 64) -> dict[str, str]:
+    return {"version": version, "url": url, "sha256": sha256}
+
+
 VERSIONS = {
     "versions": [
-        {
-            "version": "3.0.9",
-            "url": "https://example.invalid/9.bin",
-            "sha256": "99" * 32,
-        },
-        {
-            "version": "3.1.0",
-            "url": "https://example.invalid/10.bin",
-            "sha256": "10" * 32,
-        },
-        {
-            "version": "3.0.10",
-            "url": "https://example.invalid/010.bin",
-            "sha256": "01" * 32,
-        },
+        _listed("3.0.9"),
+        _listed("3.1.0"),
+        _listed("3.0.10"),
         # Skipped, as the device skips them
         {"version": "3.0.11", "url": "https://example.invalid/11.bin"},
-        {"version": "next", "url": "https://example.invalid/n.bin", "sha256": "00"},
-        {"version": f"{'9' * 5000}.0", "url": "x", "sha256": "00"},
-        {"version": "3.0.0000000099", "url": "x", "sha256": "00"},
-        {"version": "3.0000000001", "url": "x", "sha256": "00"},
-        {"version": "3.0.+1", "url": "x", "sha256": "00"},
-        {"version": "3.0. 1", "url": "x", "sha256": "00"},
+        _listed("next"),
+        _listed(f"{'9' * 5000}.0"),
+        _listed("3.0.0000000099"),
+        _listed("3.0000000001"),
+        _listed("3.0.+1"),
+        _listed("3.0. 1"),
         "3.0.12",
     ]
 }
 
 
-@pytest.mark.parametrize("version", ["3.1", "3.1.", "3.1.rc1", "3.1rc1"])
-async def test_version_without_a_patch_number(version: str) -> None:
-    """The device reads the missing number as 0."""
-    entry = {"url": "x", "sha256": "1" * 64}
-    manifest = {
-        "versions": [{"version": version, **entry}, {"version": "3.0.9", **entry}]
-    }
+async def _answer_from(
+    manifest: Any, max_version: str = "3.1.0"
+) -> tuple[UpdateCheckResultRequest | None, str]:
     download = AsyncMock(return_value=(manifest, None, None))
     with patch.object(update_manifest, "_download_manifest", download):
-        reply, _ = await answer_update_check(_check(max_version="3.1.0"))
-    assert reply.latest_version == version
+        return await answer_update_check(_check(max_version=max_version))
+
+
+@pytest.mark.parametrize(
+    ("listed", "expected"),
+    [
+        # The device reads a missing patch number as 0
+        (["3.1", "3.0.9"], "3.1"),
+        (["3.1.", "3.0.9"], "3.1."),
+        (["3.1.rc1", "3.0.9"], "3.1.rc1"),
+        (["3.1rc1", "3.0.9"], "3.1rc1"),
+        # The suffix is not compared, and the device keeps the first of equal versions
+        (["3.1.0-b", "3.1.0-a", "3.1.0"], "3.1.0-b"),
+    ],
+)
+async def test_versions_are_compared_as_on_the_device(
+    listed: list[str], expected: str
+) -> None:
+    reply, _ = await _answer_from({"versions": [_listed(v) for v in listed]})
+    assert reply is not None
+    assert reply.latest_version == expected
 
 
 async def test_ignored_versions_are_logged(caplog: pytest.LogCaptureFixture) -> None:
     caplog.set_level("DEBUG", logger=update_manifest.__name__)
-    download = AsyncMock(return_value=(VERSIONS, None, None))
-    with patch.object(update_manifest, "_download_manifest", download):
-        await answer_update_check(_check(max_version="3.1.0"))
+    await _answer_from(VERSIONS)
     assert "ignored 8 of 11 versions" in caplog.text
 
 
@@ -835,75 +840,45 @@ async def test_ignored_versions_are_logged(caplog: pytest.LogCaptureFixture) -> 
 async def test_newest_usable_version(
     max_version: str, version: str, manifest: dict[str, Any]
 ) -> None:
-    download = AsyncMock(return_value=(manifest, None, None))
-    with patch.object(update_manifest, "_download_manifest", download):
-        assert await answer_update_check(_check(max_version=max_version)) == (
-            _answer(
-                latest_version=version,
-                title="",
-                release_url="",
-                release_summary="",
-                firmware_path="",
-            ),
-            "",
-        )
+    assert await _answer_from(manifest, max_version) == (
+        _answer(
+            latest_version=version,
+            title="",
+            release_url="",
+            release_summary="",
+            firmware_path="",
+        ),
+        "",
+    )
 
 
 @pytest.mark.parametrize(
     ("max_version", "manifest"),
     [
         ("3.0.8", VERSIONS),
-        (
-            "3.0.0",
-            {"versions": [{"version": "3.0.+1", "url": "x", "sha256": "1" * 64}]},
-        ),
+        ("3.0.0", {"versions": [_listed("3.0.+1")]}),
         ("unknown", VERSIONS),
         ("3.1.0", MANIFEST),
         ("3.1.0", {"versions": {}}),
         ("3.1.0", []),
         # Not sent by a device that reads builds
         ("", VERSIONS),
-        (
-            "3.1.0",
-            {
-                "versions": [
-                    {"version": f"3.1.0-{'x' * 9000}", "url": "x", "sha256": "1" * 64}
-                ]
-            },
-        ),
+        ("3.1.0", {"versions": [_listed(f"3.1.0-{'x' * 9000}")]}),
     ],
 )
 async def test_no_usable_version(max_version: str, manifest: Any) -> None:
-    download = AsyncMock(return_value=(manifest, None, None))
-    with patch.object(update_manifest, "_download_manifest", download):
-        assert await answer_update_check(_check(max_version=max_version)) == NO_ANSWER
+    assert await _answer_from(manifest, max_version) == NO_ANSWER
 
 
 @pytest.mark.parametrize(
-    "entry",
+    "newest",
     [
-        {"url": "", "sha256": "1" * 64},
-        {"url": "x", "sha256": ""},
-        {"url": "x", "sha256": "1" * 63},
-        {"url": "x", "sha256": "g" * 64},
+        _listed("3.1.0", url=""),
+        _listed("3.1.0", sha256=""),
+        _listed("3.1.0", sha256="1" * 63),
+        _listed("3.1.0", sha256="g" * 64),
     ],
 )
-async def test_newest_version_not_installable(entry: dict[str, str]) -> None:
+async def test_newest_version_not_installable(newest: dict[str, str]) -> None:
     """The device picks this entry and refuses it, so an older one is not offered."""
-    manifest = {"versions": [{"version": "3.1.0", **entry}, VERSIONS["versions"][0]]}
-    download = AsyncMock(return_value=(manifest, None, None))
-    with patch.object(update_manifest, "_download_manifest", download):
-        assert await answer_update_check(_check(max_version="3.1.0")) == NO_ANSWER
-
-
-async def test_first_of_equal_versions() -> None:
-    """The suffix is not compared, and the device keeps the first of equal versions."""
-    entry = {"url": "x", "sha256": "1" * 64}
-    manifest = {
-        "versions": [{"version": v, **entry} for v in ("3.1.0-b", "3.1.0-a", "3.1.0")]
-    }
-    download = AsyncMock(return_value=(manifest, None, None))
-    with patch.object(update_manifest, "_download_manifest", download):
-        reply, _ = await answer_update_check(_check(max_version="3.1.0"))
-    assert reply is not None
-    assert reply.latest_version == "3.1.0-b"
+    assert await _answer_from({"versions": [newest, _listed("3.0.9")]}) == NO_ANSWER

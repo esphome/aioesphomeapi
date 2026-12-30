@@ -68,9 +68,7 @@ class _CachedManifest:
     builds: dict[str, _Build]  # chipFamily -> the build the device installs
     etag: str | None
     last_modified: str | None
-    versions: list[_Version] = field(
-        default_factory=list
-    )  # usable entries of a manifest that lists versions
+    versions: list[_Version]  # usable entries of a manifest that lists versions
     warned: set[str] = field(default_factory=set)  # chip families already logged
     size_warned: bool = False  # a reply too large for the device already logged
 
@@ -237,6 +235,25 @@ async def answer_update_check(
     return _answer_from_builds(request, manifest)
 
 
+def _reply(
+    request: UpdateCheckRequest, manifest: _CachedManifest, **fields: str
+) -> UpdateCheckResultRequest | None:
+    """Return a reply with these fields, or None when it is too large for the device."""
+    reply = UpdateCheckResultRequest(
+        key=request.key,
+        device_id=request.device_id,
+        request_id=request.request_id,
+        **fields,
+    )
+    if reply.ByteSize() > MAX_REPLY_BYTES:
+        manifest.log_too_large(
+            "Update manifest %s has fields too long for the device",
+            request.manifest_url,
+        )
+        return None
+    return reply
+
+
 def _answer_from_builds(
     request: UpdateCheckRequest, manifest: _CachedManifest
 ) -> tuple[UpdateCheckResultRequest | None, str]:
@@ -268,20 +285,16 @@ def _answer_from_builds(
         )
         return None, ""
     _clear_failures(url)
-    reply = UpdateCheckResultRequest(
-        key=request.key,
-        device_id=request.device_id,
-        request_id=request.request_id,
+    # The fields first, so a reply too large without the notes is not blamed on them
+    reply = _reply(
+        request,
+        manifest,
         latest_version=manifest.version,
         title=manifest.name,
         release_url=build.release_url,
         firmware_path=build.path,
     )
-    # The fields first, so a reply too large without the notes is not blamed on them
-    if reply.ByteSize() > MAX_REPLY_BYTES:
-        manifest.log_too_large(
-            "Update manifest %s has fields too long for the device", url
-        )
+    if reply is None:
         return None, ""
     if request.want_summary:
         reply.release_summary = build.summary
@@ -325,18 +338,8 @@ def _answer_from_versions(
             safe_label_str(best.version, _MAX_LOG_LEN),
         )
         return None
-    reply = UpdateCheckResultRequest(
-        key=request.key,
-        device_id=request.device_id,
-        request_id=request.request_id,
-        latest_version=best.version,
-    )
-    if reply.ByteSize() > MAX_REPLY_BYTES:
-        manifest.log_too_large(
-            "Update manifest %s has fields too long for the device", url
-        )
-        return None
-    _clear_failures(url)
+    if (reply := _reply(request, manifest, latest_version=best.version)) is not None:
+        _clear_failures(url)
     return reply
 
 
@@ -478,15 +481,14 @@ def _versions_from_manifest(url: str, manifest: Any) -> list[_Version]:
 def _parse_manifest(
     url: str, manifest: Any, etag: str | None, last_modified: str | None
 ) -> _CachedManifest:
+    versions = _versions_from_manifest(url, manifest)
     # Kept even when not valid, so an unchanged one is a 304 and not downloaded again
     if (
         not isinstance(manifest, dict)
         or not isinstance(manifest.get("builds"), list)
         or not _is_text(version := manifest.get("version"))
     ):
-        return _CachedManifest(
-            "", None, {}, etag, last_modified, _versions_from_manifest(url, manifest)
-        )
+        return _CachedManifest("", None, {}, etag, last_modified, versions)
     name = manifest.get("name")
     bad: set[str] = set()
     builds = _builds_from_manifest(manifest, bad)
@@ -497,7 +499,7 @@ def _parse_manifest(
         builds,
         etag,
         last_modified,
-        _versions_from_manifest(url, manifest),
+        versions,
     )
 
 
