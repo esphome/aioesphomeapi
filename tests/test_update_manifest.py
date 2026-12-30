@@ -768,3 +768,63 @@ async def test_not_modified_but_no_longer_to_be_stored() -> None:
     assert reply is not None
     assert reply.latest_version == "2.0.0"
     assert url not in update_manifest._manifest_cache
+
+
+VERSIONS = {
+    "versions": [
+        {"version": "3.0.9", "url": "https://example.invalid/9.bin", "sha256": "99"},
+        {"version": "3.1.0", "url": "https://example.invalid/10.bin", "sha256": "10"},
+        {"version": "3.0.10", "url": "https://example.invalid/010.bin", "sha256": "01"},
+        # Skipped, as the device skips them
+        {"version": "3.0.11", "url": "https://example.invalid/11.bin"},
+        {"version": "next", "url": "https://example.invalid/n.bin", "sha256": "00"},
+        {"version": f"{'9' * 5000}.0", "url": "x", "sha256": "00"},
+        "3.0.12",
+    ]
+}
+
+
+@pytest.mark.parametrize(
+    ("max_version", "version", "path"),
+    [
+        ("3.1.0", "3.1.0", "https://example.invalid/10.bin"),
+        ("4.0", "3.1.0", "https://example.invalid/10.bin"),
+        ("3.0.99", "3.0.10", "https://example.invalid/010.bin"),
+        ("3.0.9", "3.0.9", "https://example.invalid/9.bin"),
+    ],
+)
+async def test_newest_usable_version(max_version: str, version: str, path: str) -> None:
+    download = AsyncMock(return_value=(VERSIONS, None, None))
+    with patch.object(update_manifest, "_download_manifest", download):
+        assert await answer_update_check(_check(max_version=max_version)) == (
+            _answer(
+                latest_version=version,
+                title="",
+                release_url="",
+                release_summary="",
+                firmware_path=path,
+            ),
+            "",
+        )
+
+
+@pytest.mark.parametrize(
+    ("max_version", "manifest"),
+    [
+        ("3.0.8", VERSIONS),
+        ("unknown", VERSIONS),
+        ("3.1.0", MANIFEST),
+        ("3.1.0", {"versions": {}}),
+        ("3.1.0", []),
+        # Not sent by a device that reads builds
+        ("", VERSIONS),
+        (
+            "3.1.0",
+            {"versions": [{"version": "3.1.0", "url": "x" * 9000, "sha256": "10"}]},
+        ),
+    ],
+)
+async def test_no_usable_version(max_version: str, manifest: Any) -> None:
+    download = AsyncMock(return_value=(manifest, None, None))
+    with patch.object(update_manifest, "_download_manifest", download):
+        assert await answer_update_check(_check(max_version=max_version)) == NO_ANSWER
