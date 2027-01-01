@@ -58,6 +58,7 @@ def test_humidifier_info_conversion_preserves_modes_and_range() -> None:
             max_humidity=70,
             humidity_step=2.5,
             supported_modes=["auto", "sleep"],
+            supports_active=True,
         )
     )
     assert isinstance(info, HumidifierInfo)
@@ -66,6 +67,12 @@ def test_humidifier_info_conversion_preserves_modes_and_range() -> None:
     assert info.max_humidity == 70
     assert info.humidity_step == 2.5
     assert info.supported_modes == ["auto", "sleep"]
+    assert info.supports_active is True
+
+
+def test_humidifier_info_activity_unsupported_by_default() -> None:
+    info = HumidifierInfo.from_pb(ListEntitiesHumidifierResponse())
+    assert info.supports_active is False
 
 
 def test_humidifier_state_conversion_preserves_unknown_values() -> None:

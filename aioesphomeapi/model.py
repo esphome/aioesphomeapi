@@ -1331,6 +1331,7 @@ class HumidifierInfo(EntityInfo):
         default=0.0, converter=fix_float_single_double_conversion
     )
     supported_modes: list[str] = converter_field(default_factory=list, converter=list)
+    supports_active: bool = False
 
 
 @_frozen_dataclass_decorator
