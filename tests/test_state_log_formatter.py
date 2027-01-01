@@ -213,7 +213,8 @@ def test_humidifier_basic() -> None:
         "[S][humidifier]: 'Humidifier' >> ON\n"
         "[S][humidifier]:   Current Humidity: 45%\n"
         "[S][humidifier]:   Target Humidity: 50%\n"
-        "[S][humidifier]:   Mode: auto"
+        "[S][humidifier]:   Mode: auto\n"
+        "[S][humidifier]:   Active: YES"
     )
 
 

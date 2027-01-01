@@ -39,6 +39,7 @@ from aioesphomeapi.api_pb2 import (
     FanStateResponse,
     HomeassistantActionRequest,
     HomeassistantServiceMap,
+    HumidifierStateResponse,
     InfraredRFReceiveEvent as InfraredRFReceiveEventPb,
     LightStateResponse,
     ListEntitiesAlarmControlPanelResponse,
@@ -50,6 +51,7 @@ from aioesphomeapi.api_pb2 import (
     ListEntitiesDateTimeResponse,
     ListEntitiesEventResponse,
     ListEntitiesFanResponse,
+    ListEntitiesHumidifierResponse,
     ListEntitiesInfraredResponse,
     ListEntitiesLightResponse,
     ListEntitiesLockResponse,
@@ -153,6 +155,8 @@ from aioesphomeapi.model import (
     FanInfo,
     FanState,
     HomeassistantServiceCall,
+    HumidifierInfo,
+    HumidifierState,
     InfraredCapability,
     InfraredInfo,
     InfraredRFReceiveEvent,
@@ -437,6 +441,8 @@ def test_api_version_ord():
         (ExecuteServiceResponse, ExecuteServiceResponsePb),
         (WaterHeaterInfo, ListEntitiesWaterHeaterResponse),
         (WaterHeaterState, WaterHeaterStateResponse),
+        (HumidifierInfo, ListEntitiesHumidifierResponse),
+        (HumidifierState, HumidifierStateResponse),
         (SerialProxyInfo, SerialProxyInfoPb),
         (SerialProxyDataReceived, SerialProxyDataReceivedPb),
         (SerialProxyModemPins, SerialProxyGetModemPinsResponsePb),
@@ -463,6 +469,7 @@ def test_basic_pb_conversions(model, pb):
         (SwitchState, SwitchStateResponse),
         (ClimateState, ClimateStateResponse),
         (WaterHeaterState, WaterHeaterStateResponse),
+        (HumidifierState, HumidifierStateResponse),
     ],
 )
 def test_missing_state_from_pb(model, pb):
@@ -736,6 +743,7 @@ def test_user_service_conversion_with_optional_args():
         TextInfo,
         TimeInfo,
         WaterHeaterInfo,
+        HumidifierInfo,
     ],
 )
 def test_build_unique_id(model: type[EntityInfo]) -> None:
@@ -2058,6 +2066,11 @@ STATE_RESPONSE_DEVICE_ID_TEST_DATA = [
     (DateTimeStateResponse, DateTimeState, {"epoch_seconds": 1737000000}),
     (UpdateStateResponse, UpdateState, {"current_version": "1.0.0"}),
     (WaterHeaterStateResponse, WaterHeaterState, {"current_temperature": 60.0}),
+    (
+        HumidifierStateResponse,
+        HumidifierState,
+        {"state": True, "current_humidity": 45.5},
+    ),
 ]
 
 

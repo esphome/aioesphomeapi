@@ -95,6 +95,29 @@ def test_humidifier_state_conversion_preserves_unknown_values() -> None:
     assert state.device_id == 7
 
 
+def test_humidifier_state_conversion_preserves_populated_values() -> None:
+    state = SUBSCRIBE_STATES_RESPONSE_TYPES[HumidifierStateResponse].from_pb(
+        HumidifierStateResponse(
+            key=2,
+            device_id=7,
+            state=True,
+            current_humidity=45.5,
+            target_humidity=50.0,
+            mode="auto",
+            active=True,
+            missing_state=False,
+        )
+    )
+    assert isinstance(state, HumidifierState)
+    assert state.state is True
+    assert state.current_humidity == 45.5
+    assert state.target_humidity == 50.0
+    assert state.mode == "auto"
+    assert state.active is True
+    assert state.missing_state is False
+    assert state.device_id == 7
+
+
 def test_humidifier_wire_message_ids() -> None:
     assert MESSAGE_TYPE_TO_PROTO[167] is ListEntitiesHumidifierResponse
     assert MESSAGE_TYPE_TO_PROTO[168] is HumidifierStateResponse

@@ -6723,6 +6723,7 @@ async def test_calls_after_connection_closed(
         client.climate_command,
         client.cover_command,
         client.fan_command,
+        client.humidifier_command,
         client.light_command,
         client.valve_command,
         client.media_player_command,

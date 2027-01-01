@@ -326,6 +326,8 @@ def _format_humidifier(state: HumidifierState, info: EntityInfo | None) -> str |
         parts.append(_detail(tag, "Target Humidity", f"{state.target_humidity:.0f}%"))
     if state.mode:
         parts.append(_detail(tag, "Mode", state.mode))
+    if state.active:
+        parts.append(_detail(tag, "Active", "YES"))
     return "\n".join(parts)
 
 
