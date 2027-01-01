@@ -883,6 +883,18 @@ def test_device_info_api_encryption_provisionable() -> None:
     assert info.api_encryption_provisionable is True
 
 
+def test_device_info_ethernet_mac_address() -> None:
+    """Test DeviceInfo ethernet_mac_address conversion from protobuf."""
+    assert DeviceInfo.from_pb(DeviceInfoResponse()).ethernet_mac_address == ""
+    info = DeviceInfo.from_pb(
+        DeviceInfoResponse(
+            mac_address="A8:03:2A:A1:5A:64", ethernet_mac_address="A8:03:2A:A1:5A:67"
+        )
+    )
+    assert info.mac_address == "A8:03:2A:A1:5A:64"
+    assert info.ethernet_mac_address == "A8:03:2A:A1:5A:67"
+
+
 def test_zwave_proxy_frame_conversion() -> None:
     """Test ZWaveProxyFrame conversion from protobuf."""
     # Test with empty data
