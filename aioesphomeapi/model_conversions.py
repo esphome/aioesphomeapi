@@ -11,6 +11,7 @@ from .api_pb2 import (  # type: ignore[attr-defined]
     DateTimeStateResponse,
     EventResponse,
     FanStateResponse,
+    HumidifierStateResponse,
     LightStateResponse,
     ListEntitiesAlarmControlPanelResponse,
     ListEntitiesBinarySensorResponse,
@@ -22,6 +23,7 @@ from .api_pb2 import (  # type: ignore[attr-defined]
     ListEntitiesDateTimeResponse,
     ListEntitiesEventResponse,
     ListEntitiesFanResponse,
+    ListEntitiesHumidifierResponse,
     ListEntitiesInfraredResponse,
     ListEntitiesLightResponse,
     ListEntitiesLockResponse,
@@ -75,6 +77,8 @@ from .model import (
     EventInfo,
     FanInfo,
     FanState,
+    HumidifierInfo,
+    HumidifierState,
     InfraredInfo,
     LightInfo,
     LightState,
@@ -129,6 +133,7 @@ SUBSCRIBE_STATES_RESPONSE_TYPES: dict[Any, type[EntityState]] = {
     TimeStateResponse: TimeState,
     UpdateStateResponse: UpdateState,
     ValveStateResponse: ValveState,
+    HumidifierStateResponse: HumidifierState,
     WaterHeaterStateResponse: WaterHeaterState,
 }
 
@@ -159,6 +164,7 @@ LIST_ENTITIES_SERVICES_RESPONSE_TYPES: dict[Any, type[EntityInfo] | None] = {
     ListEntitiesTimeResponse: TimeInfo,
     ListEntitiesUpdateResponse: UpdateInfo,
     ListEntitiesValveResponse: ValveInfo,
+    ListEntitiesHumidifierResponse: HumidifierInfo,
     ListEntitiesWaterHeaterResponse: WaterHeaterInfo,
 }
 
