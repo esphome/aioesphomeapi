@@ -863,6 +863,14 @@ def test_voice_assistant_backcompat_for_device_info(
     assert info.voice_assistant_feature_flags_compat(APIVersion(1, 10)) == 42
 
 
+def test_voice_assistant_use_vad_flag_feature() -> None:
+    """The bit matches FEATURE_USE_VAD_FLAG in ESPHome's voice_assistant.h."""
+    info = DeviceInfo.from_pb(DeviceInfoResponse(voice_assistant_feature_flags=0x201))
+    assert info.voice_assistant_feature_flags_compat(APIVersion(1, 10)) == (
+        VoiceAssistantFeature.VOICE_ASSISTANT | VoiceAssistantFeature.USE_VAD_FLAG
+    )
+
+
 @pytest.mark.parametrize(
     ("flags", "home_id"),
     [

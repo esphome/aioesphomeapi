@@ -168,6 +168,7 @@ class VoiceAssistantFeature(enum.IntFlag):
     START_CONVERSATION = 1 << 5
     MULTI_CHANNEL_AUDIO = 1 << 6
     WAKE_WORD_AUDIO = 1 << 7
+    USE_VAD_FLAG = 1 << 9  # a start without USE_VAD means no silence detection
 
 
 class ZWaveProxyFeature(enum.IntFlag):
