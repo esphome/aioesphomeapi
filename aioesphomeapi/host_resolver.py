@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import defaultdict
+import contextlib
 from dataclasses import dataclass
 from ipaddress import IPv4Address, IPv6Address, ip_address
 import itertools
@@ -28,6 +29,10 @@ _LOGGER = logging.getLogger(__name__)
 
 SERVICE_TYPE = "_esphomelib._tcp.local."
 RESOLVE_TIMEOUT = 30.0
+# How long a DNS answer for a .local host waits for the mDNS answer, which
+# usually has both address families. ESP mDNS replies on a LAN within ~150 ms;
+# when mDNS never answers, the DNS answer is delayed by up to this long.
+_MDNS_SETTLE_GRACE = 0.5
 
 
 @dataclass(frozen=True)
@@ -361,27 +366,79 @@ async def async_resolve_host(
     return _finalize_resolve_results(hosts, resolve_results, exceptions)
 
 
+async def _set_when_done(
+    coro: Coroutine[Any, Any, list[AddrInfo]], settled: asyncio.Event
+) -> list[AddrInfo]:
+    """Await ``coro`` and set ``settled`` once it finishes, however it ends."""
+    try:
+        return await coro
+    finally:
+        settled.set()
+
+
+async def _wait_for_mdns_after(
+    coro: Coroutine[Any, Any, list[AddrInfo]],
+    settled: asyncio.Event,
+    grace: float,
+    held: list[AddrInfo],
+) -> list[AddrInfo]:
+    """Await ``coro``, then give mDNS a short grace to finish first.
+
+    The answer is added to ``held`` before the grace, so it is not lost
+    if the resolve times out or is cancelled while waiting.
+    """
+    result = await coro
+    held.extend(result)
+    with contextlib.suppress(TimeoutError):
+        async with asyncio_timeout(grace):
+            await settled.wait()
+    return result
+
+
 def _make_resolution_coros(
     host: str,
     port: int,
     aiozc: AsyncZeroconf | None,
     timeout: float,
+    held: list[AddrInfo],
 ) -> list[Coroutine[Any, Any, list[AddrInfo]]]:
-    """Build the resolution coroutines to race for a single host."""
+    """Build the resolution coroutines to race for a single host.
+
+    DNS answers that wait for mDNS are also added to ``held``.
+    """
     coros: list[Coroutine[Any, Any, list[AddrInfo]]] = []
+    is_local = address_is_local(host)
+    mdns_settled: asyncio.Event | None = None
     if aiozc and host_is_local_name(host):
         short_host = host.partition(".")[0]
-        coros.append(
-            _async_resolve_short_host_zeroconf(aiozc, short_host, port, timeout=timeout)
+        mdns = _async_resolve_short_host_zeroconf(
+            aiozc, short_host, port, timeout=timeout
+        )
+        # Only when mDNS asks for this same host: for sensor.floor.local it
+        # asks for sensor.local, a different device.
+        if is_local and _remove_local_suffix(host) == short_host:
+            # A faster, often IPv4-only DNS answer must not beat a dual-stack
+            # mDNS answer that is about to arrive.
+            mdns_settled = asyncio.Event()
+            mdns = _set_when_done(mdns, mdns_settled)
+        coros.append(mdns)
+
+    def _getaddrinfo(name: str) -> Coroutine[Any, Any, list[AddrInfo]]:
+        dns = _async_resolve_host_getaddrinfo(name, port)
+        if mdns_settled is None:
+            return dns
+        # At most half the timeout, so a short timeout is not mostly spent waiting
+        return _wait_for_mdns_after(
+            dns, mdns_settled, min(_MDNS_SETTLE_GRACE, timeout / 2), held
         )
 
     _LOGGER.debug("Adding DNS resolution task for %s", host)
-    coros.append(_async_resolve_host_getaddrinfo(host, port))
+    coros.append(_getaddrinfo(host))
 
     # If the host ends with .local, also try without the suffix in parallel
     # This handles cases where mDNS resolution might fail but the hostname
     # is resolvable via regular DNS (violates RFC 6762 but improves compatibility)
-    if address_is_local(host):
+    if is_local:
         stripped = _remove_local_suffix(host)
         # Skip getaddrinfo for purely numeric hostnames - they get
         # misinterpreted as decimal IP addresses by the socket library
@@ -391,7 +448,7 @@ def _make_resolution_coros(
                 "Also adding DNS resolution without .local suffix for %s",
                 stripped,
             )
-            coros.append(_async_resolve_host_getaddrinfo(stripped, port))
+            coros.append(_getaddrinfo(stripped))
 
     return coros
 
@@ -405,7 +462,8 @@ def _drain_done_tasks(
 ) -> set[str]:
     """Drain completed tasks into results/exceptions and return finished hosts."""
     finished_hosts: set[str] = set()
-    for task in done:
+    # Creation order puts the mDNS answer, IPv6 first, ahead of DNS
+    for task in [task for task in resolve_task_to_host if task in done]:
         host = resolve_task_to_host.pop(task)
         host_tasks[host].discard(task)
         if exc := task.exception():
@@ -432,6 +490,19 @@ def _cancel_sibling_tasks(
     return tasks_to_cleanup
 
 
+def _keep_held_answers(
+    held: defaultdict[str, list[AddrInfo]],
+    resolve_results: defaultdict[str, list[AddrInfo]],
+) -> None:
+    """Keep DNS answers that were still waiting for mDNS when we stopped.
+
+    They go after any results already stored; finalizing removes duplicates.
+    """
+    for host, addrs in held.items():
+        if addrs:
+            resolve_results[host].extend(addrs)
+
+
 async def _async_resolve_host(
     hosts: list[str],
     port: int,
@@ -454,10 +525,11 @@ async def _async_resolve_host(
     """
     resolve_task_to_host: dict[asyncio.Task[list[AddrInfo]], str] = {}
     host_tasks: defaultdict[str, set[asyncio.Task[list[AddrInfo]]]] = defaultdict(set)
+    held: defaultdict[str, list[AddrInfo]] = defaultdict(list)
 
     try:
         for host in hosts:
-            for coro in _make_resolution_coros(host, port, aiozc, timeout):
+            for coro in _make_resolution_coros(host, port, aiozc, timeout, held[host]):
                 task = create_eager_task(coro)
                 if task.done():
                     if exc := task.exception():
@@ -492,6 +564,7 @@ async def _async_resolve_host(
                 # ``asyncio.timeout`` semantics.
                 await asyncio.gather(*tasks_to_cleanup, return_exceptions=True)
     finally:
+        _keep_held_answers(held, resolve_results)
         # We likely get here if we get cancelled because of a timeout.
         # Cancel any remaining tasks and gather them with
         # ``return_exceptions=True``. Shield the cleanup wait so that a

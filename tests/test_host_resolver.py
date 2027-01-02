@@ -24,27 +24,28 @@ TEST_IPv6 = IPv6Address("2001:db8:85a3::8a2e:370:7334")
 TEST_IPv4 = IPv4Address("10.0.0.42")
 
 
+IPV4_ADDR_INFO = hr.AddrInfo(
+    family=socket.AF_INET,
+    type=socket.SOCK_STREAM,
+    proto=socket.IPPROTO_TCP,
+    sockaddr=hr.IPv4Sockaddr(address=str(TEST_IPv4), port=6052),
+)
+IPV6_ADDR_INFO = hr.AddrInfo(
+    family=socket.AF_INET6,
+    type=socket.SOCK_STREAM,
+    proto=socket.IPPROTO_TCP,
+    sockaddr=hr.IPv6Sockaddr(
+        address=str(TEST_IPv6),
+        port=6052,
+        flowinfo=0,
+        scope_id=0,
+    ),
+)
+
+
 @pytest.fixture
 def addr_infos() -> list[AddrInfo]:
-    return [
-        hr.AddrInfo(
-            family=socket.AF_INET,
-            type=socket.SOCK_STREAM,
-            proto=socket.IPPROTO_TCP,
-            sockaddr=hr.IPv4Sockaddr(address=str(TEST_IPv4), port=6052),
-        ),
-        hr.AddrInfo(
-            family=socket.AF_INET6,
-            type=socket.SOCK_STREAM,
-            proto=socket.IPPROTO_TCP,
-            sockaddr=hr.IPv6Sockaddr(
-                address=str(TEST_IPv6),
-                port=6052,
-                flowinfo=0,
-                scope_id=0,
-            ),
-        ),
-    ]
+    return [IPV4_ADDR_INFO, IPV6_ADDR_INFO]
 
 
 @pytest.fixture
@@ -871,6 +872,8 @@ async def test_async_resolve_host_parent_cancel_during_sibling_cleanup():
     cancellation, but it is not a strict before/after regression test.
     """
     success_event = asyncio.Event()
+    cleanup_started = asyncio.Event()
+    cleanup_interrupted = asyncio.Event()
     cleanup_block = asyncio.Event()
 
     async def fast_succeed(host: str, port: int):
@@ -891,10 +894,17 @@ async def test_async_resolve_host_parent_cancel_during_sibling_cleanup():
         try:
             await asyncio.Event().wait()
         finally:
-            await cleanup_block.wait()
+            cleanup_started.set()
+            try:
+                await cleanup_block.wait()
+            except asyncio.CancelledError:
+                cleanup_interrupted.set()
+                raise
         return []
 
     with (
+        # No grace, so the DNS answer ends the wait and the sibling is cancelled
+        patch.object(hr, "_MDNS_SETTLE_GRACE", 0),
         patch(
             "aioesphomeapi.host_resolver._async_resolve_host_getaddrinfo",
             side_effect=fast_succeed,
@@ -914,8 +924,7 @@ async def test_async_resolve_host_parent_cancel_during_sibling_cleanup():
         # cancel the slow zeroconf sibling and await it inside the
         # ``while resolve_task_to_host:`` loop.
         success_event.set()
-        await asyncio.sleep(0)
-        await asyncio.sleep(0)
+        await cleanup_started.wait()
         # Cancel the parent task while it is parked on the gather of
         # the still-cleaning-up sibling, then unblock the sibling so it
         # can finish.
@@ -924,6 +933,8 @@ async def test_async_resolve_host_parent_cancel_during_sibling_cleanup():
         with pytest.raises(asyncio.CancelledError):
             await task
         assert task.cancelled()
+        # The gather passed the parent's cancellation on to the sibling
+        assert cleanup_interrupted.is_set()
 
 
 @pytest.mark.asyncio
@@ -1055,3 +1066,207 @@ async def test_async_resolve_host_partial_success_with_timeout():
         assert len(results) == 1
         assert results[0].sockaddr.address == "192.168.1.100"
         assert results[0].sockaddr.port == 6053
+
+
+def _getaddrinfo_answering(answers: dict[str, list[Any]], delay: float = 0) -> Any:
+    """Make a fake ``loop.getaddrinfo`` that answers only the given hosts."""
+
+    async def _getaddrinfo(host: str, *args: Any, **kwargs: Any) -> list[Any]:
+        await asyncio.sleep(delay)
+        try:
+            return answers[host]
+        except KeyError:
+            raise OSError(None, "Name or service not known") from None
+
+    return _getaddrinfo
+
+
+async def _mdns_dual_stack(*args: Any, **kwargs: Any) -> list[AddrInfo]:
+    await asyncio.sleep(0.01)
+    return [IPV6_ADDR_INFO, IPV4_ADDR_INFO]
+
+
+async def _mdns_empty(*args: Any, **kwargs: Any) -> list[AddrInfo]:
+    await asyncio.sleep(0.01)
+    return []
+
+
+async def _mdns_raises(*args: Any, **kwargs: Any) -> list[AddrInfo]:
+    await asyncio.sleep(0.01)
+    msg = "mDNS failed"
+    raise ResolveAPIError(msg)
+
+
+async def _mdns_never_answers(*args: Any, **kwargs: Any) -> list[AddrInfo]:
+    await asyncio.sleep(100)
+    return []
+
+
+@pytest.mark.parametrize(
+    ("mdns", "grace", "expected"),
+    [
+        # Regression for #2064: a faster IPv4-only DNS fallback must not
+        # discard the dual-stack mDNS answer that arrives within the grace,
+        # and the mDNS answer, IPv6 first, stays ahead of the DNS one.
+        pytest.param(
+            _mdns_dual_stack,
+            10.0,
+            [IPV6_ADDR_INFO, IPV4_ADDR_INFO],
+            id="mdns_dual_stack",
+        ),
+        # With a 10 s grace, DNS returning within the 1 s bound shows it
+        # does not wait once mDNS has finished without an answer.
+        pytest.param(_mdns_empty, 10.0, [IPV4_ADDR_INFO], id="mdns_empty"),
+        pytest.param(_mdns_raises, 10.0, [IPV4_ADDR_INFO], id="mdns_raises"),
+        pytest.param(
+            _mdns_never_answers, 0.01, [IPV4_ADDR_INFO], id="mdns_never_answers"
+        ),
+    ],
+)
+async def test_resolve_host_local_dns_waits_for_mdns(
+    mdns: Any,
+    grace: float,
+    expected: list[AddrInfo],
+    mock_getaddrinfo: list[tuple[int, int, int, str, tuple[str, int]]],
+) -> None:
+    """A DNS answer for a .local host gives mDNS a short grace to answer first."""
+    loop = asyncio.get_running_loop()
+    with (
+        patch.object(hr, "_MDNS_SETTLE_GRACE", grace),
+        patch.object(hr, "_async_resolve_short_host_zeroconf", side_effect=mdns),
+        patch.object(
+            loop,
+            "getaddrinfo",
+            _getaddrinfo_answering({"example": mock_getaddrinfo[:1]}),
+        ),
+    ):
+        # A long resolve timeout keeps the capped grace at its patched value;
+        # the outer bound fails the test if DNS waits for it.
+        async with asyncio.timeout(1.0):
+            ret = await hr.async_resolve_host(["example.local"], 6052, timeout=30.0)
+
+    assert ret == expected
+
+
+async def test_resolve_host_local_mdns_answer_stays_first(
+    mock_getaddrinfo: list[tuple[int, int, int, str, tuple[str, int]]],
+) -> None:
+    """When both finish together, the mDNS answer stays ahead of the DNS one."""
+    loop = asyncio.get_running_loop()
+    with (
+        patch.object(
+            hr, "_async_resolve_short_host_zeroconf", side_effect=_mdns_dual_stack
+        ),
+        patch.object(
+            loop,
+            "getaddrinfo",
+            _getaddrinfo_answering({"example": mock_getaddrinfo[:1]}),
+        ),
+    ):
+        # Both finish in one wakeup, so repeat to cover any set iteration order
+        results = [
+            await hr.async_resolve_host(["example.local"], 6052, timeout=30.0)
+            for _ in range(20)
+        ]
+
+    assert results == [[IPV6_ADDR_INFO, IPV4_ADDR_INFO]] * 20
+
+
+async def test_resolve_host_multi_label_local_does_not_wait_for_mdns(
+    mock_getaddrinfo: list[tuple[int, int, int, str, tuple[str, int]]],
+) -> None:
+    """DNS does not wait for mDNS, which asks for sensor.local, a different host."""
+    loop = asyncio.get_running_loop()
+    with (
+        patch.object(hr, "_MDNS_SETTLE_GRACE", 10.0),
+        patch.object(
+            hr, "_async_resolve_short_host_zeroconf", side_effect=_mdns_never_answers
+        ),
+        patch.object(
+            loop,
+            "getaddrinfo",
+            _getaddrinfo_answering({"sensor.floor.local": mock_getaddrinfo[:1]}),
+        ),
+    ):
+        async with asyncio.timeout(1.0):
+            ret = await hr.async_resolve_host(
+                ["sensor.floor.local"], 6052, timeout=30.0
+            )
+
+    assert ret == [IPV4_ADDR_INFO]
+
+
+async def test_resolve_host_local_keeps_dns_answer_when_timeout_ends_grace(
+    mock_getaddrinfo: list[tuple[int, int, int, str, tuple[str, int]]],
+) -> None:
+    """A DNS answer still waiting for mDNS when the resolve times out is returned."""
+    loop = asyncio.get_running_loop()
+    with (
+        patch.object(
+            hr, "_async_resolve_short_host_zeroconf", side_effect=_mdns_never_answers
+        ),
+        # Answers after 0.3 s, so the 0.25 s grace runs past the 0.5 s timeout
+        patch.object(
+            loop,
+            "getaddrinfo",
+            _getaddrinfo_answering({"example": mock_getaddrinfo[:1]}, delay=0.3),
+        ),
+    ):
+        ret = await hr.async_resolve_host(["example.local"], 6052, timeout=0.5)
+
+    assert ret == [IPV4_ADDR_INFO]
+
+
+async def test_resolve_host_local_keeps_held_dns_answer_when_other_dns_fails() -> None:
+    """A held DNS answer is kept when mDNS answers just after the other DNS fails.
+
+    The resolver wakes for the failed lookup and drains the finished mDNS
+    task before the waiting DNS wrapper resumes, so the wrapper is cancelled.
+    """
+    local_failed = asyncio.Event()
+
+    async def _dns(host: str, port: int) -> list[AddrInfo]:
+        if host == "example":
+            return [IPV4_ADDR_INFO]
+        await asyncio.sleep(0)
+        local_failed.set()
+        msg = "Name or service not known"
+        raise ResolveAPIError(msg)
+
+    async def _mdns(*args: Any, **kwargs: Any) -> list[AddrInfo]:
+        await local_failed.wait()
+        # Finish after the resolver is woken for the failure, but before it runs
+        await asyncio.sleep(0)
+        return [IPV6_ADDR_INFO]
+
+    with (
+        patch.object(hr, "_MDNS_SETTLE_GRACE", 10.0),
+        patch.object(hr, "_async_resolve_host_getaddrinfo", side_effect=_dns),
+        patch.object(hr, "_async_resolve_short_host_zeroconf", side_effect=_mdns),
+    ):
+        async with asyncio.timeout(1.0):
+            ret = await hr.async_resolve_host(["example.local"], 6052, timeout=30.0)
+
+    assert ret == [IPV6_ADDR_INFO, IPV4_ADDR_INFO]
+
+
+async def test_resolve_host_bare_name_does_not_wait_for_mdns(
+    mock_getaddrinfo: list[tuple[int, int, int, str, tuple[str, int]]],
+) -> None:
+    """A bare hostname is not a .local name, so its DNS answer does not wait."""
+    loop = asyncio.get_running_loop()
+    with (
+        patch.object(hr, "_MDNS_SETTLE_GRACE", 10.0),
+        patch.object(
+            hr, "_async_resolve_short_host_zeroconf", side_effect=_mdns_never_answers
+        ),
+        patch.object(
+            loop,
+            "getaddrinfo",
+            _getaddrinfo_answering({"printer": mock_getaddrinfo[:1]}),
+        ),
+    ):
+        async with asyncio.timeout(1.0):
+            ret = await hr.async_resolve_host(["printer"], 6052, timeout=30.0)
+
+    assert ret == [IPV4_ADDR_INFO]
